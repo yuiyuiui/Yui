@@ -55,16 +55,14 @@ output or give the consumer another genuine direct input. Then write the
 producer under precisely its inputs. This implements `statement_closure`,
 the grouped argument and applicability criteria; it is not permission to invent a stronger theorem.
 
-At the global outline stage, name the conclusions later arguments need and
-assign manageable source-backed blocks. Record the source and use of each step in
+At the global outline stage, follow the natural structure of the given proof.
+Name the conclusions later arguments need and record the source and use of each step in
 [`proof_outline`](nl0-format.md#global-proof-outline).
 
 During local writing, read the assigned conditional packet with
 `read_author_packet(inference=...)`. Write the actual derivations in scoped
-steps and save bodies in manageable batches. Extract each substantial
-independent conclusion from those derivations before Audit A. A construction,
-its estimate and the final application can each have one consumer. Keep exact
-parameters, uniformity and scope at each cut. If two results need the same
+steps and save bodies in batches. Keep exact parameters, uniformity and scope
+at each interface. If two results need the same
 witness, prove the argument for one fixed witness or export a joint conclusion
 with a single witness. Inspect the actual paired producer scope and consumer
 use in the final graph. Report a graph blocker by locating the
@@ -73,9 +71,8 @@ prevents. Continue independent inferences and return the blockers you encounter
 in one batch with any available draft bodies. Use local steps for another sound
 organization of a complete assigned implication.
 
-Start another S when the local parameters or purpose change; export a reused
-result as N and a within-R result as a complete F. Avoid one giant copied S
-followed by a long sequence of isolated symbol patches. Copy exact supplied
+Start another S when the local parameters or purpose change. Record results
+proved and used within an R as scoped F facts. Copy exact supplied
 calculations through task-line text binding when helpful, then close the
 copied unit's actual declarations and premises. Keep all required coefficients,
 normalizations, limiting arguments and exceptional cases.

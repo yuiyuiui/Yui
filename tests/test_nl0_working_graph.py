@@ -169,12 +169,23 @@ class WorkingGraphTests(unittest.TestCase):
                 submit(4,weakened,graph,third,earlier=(original,revised))
 
     def test_both_entry_prompts_preserve_source_scope_and_revisions_keep_valid_claims(self):
+        import nl0_author
+
+        granularity=('Use ordinary rigorous mathematical granularity. '
+            'Divide the proof into inference nodes following the natural structure of the argument, choosing the boundaries you would use to write the proof clearly. '
+            'Keep closely linked calculations serving a single step together, and separate intermediate results that are reused downstream or form a distinct mathematical step. '
+            'For each node, state the premises it uses, the conclusion it establishes, and the main steps connecting them.')
+        basis_guide=(support.CORE/'nl0/references/basis-planning.md').read_text()
+        self.assertIn(granularity,basis_guide)
+        self.assertIn(granularity,nl0_author.PROMPT)
         for owner in (fg.DIRECT,fg.BASIS):
             with self.subTest(owner=owner):
                 initial=fg.global_author_prompt(owner,revision=False)
                 self.assertIn('Preserve each explicit source lemma',initial)
                 self.assertIn('real consumer application',initial)
-                self.assertEqual('compact numbered seed by default' in initial,owner==fg.BASIS)
+                self.assertIn(granularity,initial)
+                self.assertEqual('Use the compact submission to retain the numbered seed' in initial,owner==fg.BASIS)
+                self.assertNotRegex(initial,r'oversized block|resolves granularity|manageable source-backed block')
                 revised=fg.global_author_prompt(owner,revision=True)
                 self.assertIn('shared_proposition_reports',revised)
                 self.assertIn('Preserve an existing valid statement',revised)

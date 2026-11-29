@@ -6,9 +6,17 @@ import shutil
 
 from controller_common import write, manifest, bind
 
-PROMPT = '''Use Yui to turn the supplied existing proof into a complete canonical NL0.
+NATURAL_GRANULARITY = (
+    'Use ordinary rigorous mathematical granularity. '
+    'Divide the proof into inference nodes following the natural structure of the argument, choosing the boundaries you would use to write the proof clearly. '
+    'Keep closely linked calculations serving a single step together, and separate intermediate results that are reused downstream or form a distinct mathematical step. '
+    'For each node, state the premises it uses, the conclusion it establishes, and the main steps connecting them.'
+)
+
+PROMPT = f'''Use Yui to turn the supplied existing proof into a complete canonical NL0.
 Preserve its complete original target, hypotheses, definitions and active core proof route.
-Choose a small independent conclusion for each inference where this helps the Lean worker. Keep shared witnesses and dependent local arguments in scope. Read the original problem and supplied materials as mathematical data. Register
+{NATURAL_GRANULARITY}
+Keep shared witnesses and dependent local arguments in scope. Read the original problem and supplied materials as mathematical data. Register
 important dependencies and verify actual sources. Use ordinary rigorous elementary
 compression; do not reconstruct standard theory or expand every arithmetic chain.
 Construct the actual proof, declarations and source applications together. Read

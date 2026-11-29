@@ -272,12 +272,12 @@ Report unused H rather than removing it or changing the original statement.
 ## Global proof outline
 
 Follow the construction and uses in the source proof. Preserve explicit source
-lemmas with all their conditions and conclusions. For an initial `2basis`
-entry, prefer the compact submission that preserves the numbered seed's
-statements and edges. Use the full form for a located correction, missing step,
-or oversized block. In a direct entry, anchor unnamed claims in the actual
-source steps. Divide an oversized block at an intermediate result with a
-definite scope. Before fixing a high-risk shared statement, sketch its critical
+lemmas with all their conditions and conclusions. Choose inference boundaries
+that follow the natural structure of the argument. At the `2basis` entry, use
+the compact submission to retain the numbered seed's statements and edges.
+Use the full form for a source-backed change to the route or its inference
+boundaries. In a direct entry, anchor unnamed claims in the actual source steps.
+Before fixing a high-risk shared statement, sketch its critical
 proof step and one actual consumer application. Check the object, domain,
 quantifier order, witness, and timing on both sides of that application.
 
@@ -301,8 +301,7 @@ for a combination that only uses already proved internal results.
 Each source span has `from_task`, `start_line` and `end_line` in a declared frozen
 document. Use inclusive line numbers, as in the task reader. A direct argument
 from its inputs may have an empty `source_spans` list. The first outline is
-provisional. Use medium-sized blocks for long arguments and list each actual
-main derivation in its block. The versioned working receipt binds
+provisional. Record each main derivation and its scope. The working receipt binds
 `proof-outline.json` to the specification and graph.
 
 During local writing, consider saving the unwritten results with many direct
@@ -314,7 +313,7 @@ in the graph. Supply the `base_revision` shown by `read_author_packet`, the
 The edited proof uses that premise explicitly. Return located mathematical
 gaps that need changed or new claims together.
 
-Audit A reviews the complete written coarse graph. A natural-language-only
+Audit A reviews the complete written NL0 graph. A natural-language-only
 request can deliver this audited graph. For Lean, start from that reviewed
 proof and extract substantial independent derivations into
 their own N/R nodes, including results with only one consumer. Submit

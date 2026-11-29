@@ -450,15 +450,15 @@ def prior_versions(binding,root):
 
 def global_author_prompt(owner, *, revision):
     from graph_repair import RULE
+    from nl0_author import NATURAL_GRANULARITY
+
     prompt=('Follow the source proof in its order of construction and use. Preserve each explicit source lemma '
             'with its full conditions and conclusion. Where the source has no named lemma, locate the actual '
-            'case, construction or argument in the outline. Give each R a manageable source-backed block. '
-            'Divide an oversized block at a source-backed intermediate result with a definite scope. '
-            'For a few high-risk results used across blocks, sketch the producer\'s critical step and one '
+            'case, construction or argument in the outline. '+NATURAL_GRANULARITY+' '
+            'For a few high-risk shared results, sketch the producer\'s critical step and one '
             'real consumer application before fixing the interface. Compare the same object, domain, quantifier '
             'order, witness and timing at that use. '
-            'Inside each block list the distinct main derivations so the local author can write and extract their precise interfaces. '
-            'Keep routine calculations local. Record the shared witnesses, sets, parameters and scope at drafted boundaries. '
+            'Record the shared witnesses, sets, parameters and scope at drafted boundaries. '
             'Preserve the complete target, original H, parameters and foundation material. You own the intermediate statements and edges. '
             'Use the NL0 specification and proposition fields, including nontrivial M/E source evidence. '
             'Register the definitions used anywhere in the proof in spec.definitions. In P.definitions and P.objects list '
@@ -469,27 +469,24 @@ def global_author_prompt(owner, *, revision):
             'Each step states its conclusion, what it uses (direct inputs, optionally B IDs, or earlier steps named S001, S002, ...), '
             'and the actual source_spans using from_task, start_line, end_line. All earlier steps and direct inputs must feed the final step. '
             'Use actual inclusive task-input line numbers; an inference derived directly from its inputs can use empty source_spans. '
-            'Make the source assignments manageable and flag the actual main steps, including substantial single-use work. '
-            'A short final combination of previously proved inputs is one step. This is a provisional outline. '
-            'The next author writes the proofs and resolves granularity before independent audit. '
+            'This is a provisional outline. The next author writes the proofs under these interfaces for independent Audit A. '
             +RULE+' For a checked candidate, read_author_packet shows a proposed receiving scope. ')
     if revision:
         prompt+=(' In global-findings.json, use consecutive_blockers and shared_proposition_reports to compare the actual '
                  'consumers across rounds. Check their objects, domains and witnesses together. Preserve an existing valid '
-                 'statement and its consumers when only one use needs a stronger fact. Add a separate small lemma for that use. '
+                 'statement and its consumers when only one use needs a stronger fact. Add a separate lemma for that use. '
                  'Use an explicit implication only when it proves the old claim on the same object, domain and hypotheses. '
                  'Repair false statements and identify their affected uses. Put specialized bounds and absorption conditions '
-                 'in the estimates that need them. Keep common definitions focused on the shared mathematical objects. '
-                 'Extract independent claims from an overloaded interface or explain which shared witness keeps them together.')
+                 'in the estimates that need them. Keep common definitions focused on the shared mathematical objects.')
     if owner==BASIS:
         prompt+=('Read numbered-basis-graph.json for the allocated M/E nodes, their exact statements and all consumer edges. '
                  'Native M technical source metadata is inherited automatically from the pre-freeze checked source; '
                  'you may omit its source except hypotheses. Do not query or replace the frozen declaration. '
                  'Prepared E references the checked YuiBasis.B proof; supply its semantic attribution and notation map. '
                  'Use declared document IDs in E evidence, e.g. {"input":"problem.md"}. '
-                 'Use the compact numbered seed by default for the initial graph. Submit spec, proposition_details, '
+                 'Use the compact submission to retain the numbered seed. Submit spec, proposition_details, '
                  'inference_definitions and proof_outline so the given statements and dependencies carry through verbatim. '
-                 'Use a full submission for a specific source-backed correction, missing step or oversized block. '
+                 'Use a full submission for a source-backed change to the route or its inference boundaries. '
                  'For each change identify the actual source step and consumer. In a changed inference, list its direct B IDs in basis. '
                  'Use rename_foundations (B ID to new graph ID) to rename all uses together. On revisions, start with '
                  'the prior working labels. Omit case_id; the controller fills it. ')
@@ -785,13 +782,11 @@ def local_stage(job, directory, budget, *, baseline=None, obligations=None, chec
                  'If a needed, unchanged proposition already exists in this working graph, use check_draft with '
                  'attach_input: {base_revision, inference, premise, outline_step}. Read the current graph_revision '
                  'in read_author_packet and name the 1-based outline step that uses it. Then write that proof '
-                 'under the updated packet. Do this before refining. Report gaps requiring a changed or new claim together. '
-                 'For a large block, first write medium-size parts using explicit S steps and F facts. ')
+                 'under the updated packet. Report gaps requiring a changed or new claim together. ')
     if early.is_file():
         prompt+=(' Read foundation-findings.json for source support that needs a local argument. '
                  'Write the actual bridge or document an exact mathematical gap.')
-    prompt+=('Deliver the written coarse inferences with the assigned interfaces. '
-             'The coarse graph is independently audited before any Lean-track refinement.')
+    prompt+='Deliver the complete written inferences under the assigned interfaces for independent Audit A.'
     stage=ArtifactStage(directory/'stage',prompt,phase=LOCAL,kind='nl0',case_id=job['case'],
                         inputs=inputs/'inputs.json',budget=budget,timeout=full_workflow.stage_seconds(budget),
                         check_handoff=check_handoff,require_refinement=False)
