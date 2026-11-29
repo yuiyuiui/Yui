@@ -15,7 +15,10 @@ from execution_state import atomic
 from collections import defaultdict
 
 VERSION='yui-review-reuse-1'
-SCOPED_VERSION='yui-review-reuse-2'
+LEGACY_SCOPED_VERSION='yui-review-reuse-2'
+SCOPED_VERSION='yui-review-reuse-3'
+SCOPED_VERSIONS={LEGACY_SCOPED_VERSION,SCOPED_VERSION}
+SCOPED_ITEMS={'source','definition','target'}
 SEMANTIC_RULES=('nl0/references/nl0-format.md','nl0/references/self-containment.md',
                 'nl0/references/audit-a.md','nl0/references/external-theorems.md','nl0/references/logical-rules.md',
                 'nl0/references/background-notes.md')
@@ -66,7 +69,26 @@ def data_from_files(graph_path,spec_path):
     return ({'graph_sha256':sha(graph_path),'spec_sha256':sha(spec_path)},graph,spec,props,steps,defs,closure,None)
 
 
-def context(data,scope,*,semantic_rules=None,structure_policy='whole_graph',review_scope='legacy'):
+def review_dependencies(data, scope, *, follow_guards=True):
+    """Find the declarations needed to interpret one global judgment."""
+    _,_,spec,props,_,defs,closure,_=data
+    kind,_,key=scope.partition(':')
+    ports=({'P',*[h['id'] for h in spec['hypotheses']]} if kind=='target' else
+           {key} if kind=='source' else set())
+    pending=closure([key] if kind=='definition' else (d for p in ports for d in props[p]['definitions']))
+    definitions=set()
+    while pending:
+        definitions.update(pending)
+        guards={p for d in pending for p in defs[d]['requires']}-ports
+        ports.update(guards)
+        if not follow_guards:
+            break
+        pending=closure(d for p in guards for d in props[p]['definitions'])-definitions
+    return ports,definitions
+
+
+def context(data,scope,*,semantic_rules=None,structure_policy='whole_graph',review_scope='legacy',
+            scoped_version=SCOPED_VERSION):
     import nl0
     _,graph,spec,props,steps,defs,closure,_=data
     common={'version':VERSION,'semantic_rules':rules() if semantic_rules is None else semantic_rules,
@@ -74,6 +96,13 @@ def context(data,scope,*,semantic_rules=None,structure_policy='whole_graph',revi
     active=[r['sha256'] for r in spec.get('inputs',[]) if Path(r['path']).name=='proof-context.json']
     if active:common['active_proof_context']=active
     kind,_,key=scope.partition(':')
+    if review_scope=='standalone' and scoped_version==SCOPED_VERSION:
+        ports,definitions=review_dependencies(data,scope)
+        propositions=deepcopy({p:props[p] for p in sorted(ports)})
+        for proposition in propositions.values():
+            proposition.get('usage',{}).pop('inferences',None)
+        return {**common,'version':scoped_version,'frozen_inputs':spec['inputs'],
+                'propositions':propositions,'definitions':[defs[d] for d in sorted(definitions)]}
     if kind=='packet':
         packet=deepcopy(nl0.packet(data,key))
         # Only these known envelope fields are excluded. Other hashes, guards,
@@ -101,7 +130,8 @@ def context(data,scope,*,semantic_rules=None,structure_policy='whole_graph',revi
     else:raise ValueError('Unknown review scope '+scope)
     common=deepcopy(common)
     if review_scope=='standalone':
-        common['version']=SCOPED_VERSION
+        # Previously issued scoped receipts keep their original hash computation.
+        common['version']=scoped_version
         common['frozen_inputs']=spec['inputs']
         if kind=='target':
             ids=[*props['P']['definitions'],*(d for h in spec['hypotheses'] for d in props[h['id']]['definitions'])]
@@ -114,7 +144,7 @@ def context(data,scope,*,semantic_rules=None,structure_policy='whole_graph',revi
         for item in [*common['guards'].values(),*common.get('hypothesis_ports',{}).values()]:
             item.get('usage',{}).pop('inferences',None)
     elif review_scope=='contextual':
-        common['version']=SCOPED_VERSION
+        common['version']=scoped_version
         # A source statement can rely on an undeclared definition or bridge.
         # Qualify the exact context until that support has an explicit scope.
         common['reviewed_graph']=data[0]['graph_sha256']
@@ -127,16 +157,15 @@ def context(data,scope,*,semantic_rules=None,structure_policy='whole_graph',revi
 def reviewed_scope(data, scope, row, selection):
     """Use the limited footprint only for judgments that cite that footprint."""
     kind,_,key=scope.partition(':')
-    if selection.get('context_policy')!=SCOPED_VERSION or kind not in {'source','definition','target'}:
+    version=selection.get('context_policy')
+    if version not in SCOPED_VERSIONS or kind not in SCOPED_ITEMS:
         return 'legacy'
-    if not selection.get('foundation_only'):
+    early=selection.get('foundation_only',False)
+    if not early and (version==LEGACY_SCOPED_VERSION or kind=='source'):
         return 'contextual' if kind=='source' else 'legacy'
-    _,graph,spec,props,_,defs,closure,_=data
-    ids={'P',*[h['id'] for h in spec['hypotheses']]} if kind=='target' else {key} if kind=='source' else set()
-    ds=set().union(*(closure(props[p]['definitions']) for p in ids))
-    if kind=='definition':
-        ds=closure([key])
-    ids.update(p for did in ds for p in defs[did]['requires'])
+    _,graph,spec,props,*_=data
+    ids,ds=review_dependencies(data,scope,follow_guards=version==SCOPED_VERSION)
+    fallback=None if early else 'contextual'
     prop_indices={str(i) for i,p in enumerate(graph['propositions']) if p['id'] in ids}
     def_indices={str(i) for i,d in enumerate(spec['definitions']) if d['id'] in ds}
     documents={Path(r['path']).name for r in spec['inputs']}
@@ -152,16 +181,16 @@ def reviewed_scope(data, scope, row, selection):
             if name=='nl0.json':
                 if (not sep or len(fields)<2 or fields[0]!='propositions'
                         or fields[1] not in prop_indices or fields[2:3]==['usage']):
-                    return None
+                    return fallback
             elif name=='spec.json':
                 if (not sep or (fields[0]=='definitions' and
                                (len(fields)<2 or fields[1] not in def_indices))):
-                    return None
+                    return fallback
             elif name in {'external-source-evidence.json','signature-evidence.json'}:
                 if kind!='source' or not sep or fields[0]!=key:
-                    return None
+                    return fallback
             elif name not in documents:
-                return None
+                return fallback
     return 'standalone'
 
 
@@ -245,8 +274,8 @@ class ReviewIndex:
                     continue
                 if not row.get('notes') or not (passing or unverified_source):continue
                 policy='public_graph' if scope=='structure' else 'whole_graph'
-                if not selection and plan.get('context_policy')==SCOPED_VERSION and scope.startswith('source:'):
-                    # An unbound new assignment cannot fall back to the old source fingerprint.
+                if scope.partition(':')[0] in SCOPED_ITEMS and selection.get('context_policy')!=SCOPED_VERSION:
+                    # Old scoped judgments stay readable but cannot seed a new review.
                     continue
                 review_scope=reviewed_scope(old,scope,row,selection)
                 if review_scope is None:continue
@@ -269,7 +298,7 @@ class ReviewIndex:
             scopes = dict.fromkeys(scope for scope, _, _ in self.items)
         for scope in scopes:
             policy = 'public_graph' if scope == 'structure' else 'whole_graph'
-            choices=('standalone','contextual','legacy') if scope.split(':')[0] in {'target','definition','source'} else ('legacy',)
+            choices=('standalone','contextual') if scope.partition(':')[0] in SCOPED_ITEMS else ('legacy',)
             for review_scope in choices:
                 try:
                     current = context(data, scope, structure_policy=policy, semantic_rules=self.rules,
@@ -350,7 +379,7 @@ def read_binding(case,binding,*,strict_background=False):
             raise ValueError('Stale or escaping inherited review evidence')
         return path
     record=load(checked(binding))
-    if record['version'] not in {VERSION,SCOPED_VERSION}:raise ValueError('Unsupported review inheritance')
+    if record['version'] not in {VERSION,*SCOPED_VERSIONS}:raise ValueError('Unsupported review inheritance')
     paths={}
     for key,row in record['previous'].items():
         try:
@@ -383,20 +412,24 @@ def validate(case,binding,data,scope,entry=None,*,strict_background=False):
     if record['selector']!=selector:raise ValueError('Inherited review selector differs from its scope')
     old=data_from_files(paths['graph'],paths['spec'])
     policy=record.get('structure_policy','whole_graph')
-    review_scope=record['review_scope'] if record['version']==SCOPED_VERSION else 'legacy'
+    version=record['version']
+    review_scope=record['review_scope'] if version in SCOPED_VERSIONS else 'legacy'
     raw=raw_from_binding(case,binding)
     if review_scope!='legacy':
         selection=load(paths['selection'])
         manifest=load(paths['manifest'])
         if (manifest['task_documents'].get('review-selection.json')!=sha(paths['selection'])
+                or selection.get('context_policy')!=version
                 or scope not in selection['required_scopes']
                 or reviewed_scope(old,scope,raw,selection)!=review_scope):
             raise ValueError('Inherited review did not assess its claimed context')
     archive=Path(case)/'review-evidence/execution'
     semantic_rules=({key:sha(archive/'rules'/Path(key).name) for key in SEMANTIC_RULES}
                     if archive.is_dir() else rules())
-    old_context=context(old,scope,structure_policy=policy,semantic_rules=semantic_rules,review_scope=review_scope)
-    new_context=context(data,scope,structure_policy=policy,semantic_rules=semantic_rules,review_scope=review_scope)
+    old_context=context(old,scope,structure_policy=policy,semantic_rules=semantic_rules,review_scope=review_scope,
+                        scoped_version=version)
+    new_context=context(data,scope,structure_policy=policy,semantic_rules=semantic_rules,review_scope=review_scope,
+                        scoped_version=version)
     if old_context!=new_context or hashed(new_context)!=record['context_sha256']:
         raise ValueError('Inherited review mathematical context changed')
     result=load(paths['result']);manifest=load(paths['manifest']);exposure=load(paths['exposure'])

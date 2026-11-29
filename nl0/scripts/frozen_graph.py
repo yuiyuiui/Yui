@@ -405,7 +405,6 @@ def preserve_originals(prior, current, *, basis):
     new_labels=current['graph'].get('foundation_ports',{}).get('labels',{})
     next_label={label:new_labels.get(b) for b,label in old_labels.items()}
     protected={k for k in old if k=='P' or k.startswith('H') or (basis and k.startswith(('M','E')))}
-    used_definitions=set()
     for key in protected:
         row=old[key]
         target=next_label.get(key,key)
@@ -413,6 +412,11 @@ def preserve_originals(prior, current, *, basis):
             expected={**row,'id':target}
             expected.pop('usage',None)
             actual={k:v for k,v in new[target].items() if k!='usage'}
+            if key=='P':
+                # Audit A checks the author's interpretation of the frozen target.
+                for field in ('definitions','objects'):
+                    expected.pop(field)
+                    actual.pop(field)
             if row['kind']=='mathlib':
                 # Each revision independently verifies these probe receipts against pinned source bytes.
                 expected=deepcopy(expected)
@@ -427,19 +431,8 @@ def preserve_originals(prior, current, *, basis):
                 expected['source']['evidence']=[current_record if r==previous else r for r in expected['source']['evidence']]
             if expected!=actual:
                 raise ValueError('Original or foundation declaration changed at '+key)
-            used_definitions.update(row['definitions'])
         elif key=='P' or key.startswith('H'):
             raise ValueError('Original proposition omitted: '+key)
-    old_defs,new_defs=indexed(before['definitions']),indexed(after['definitions'])
-    pending=list(used_definitions)
-    while pending:
-        rid=pending.pop()
-        definition=old_defs[rid]
-        if definition!=new_defs.get(rid):
-            raise ValueError('Definition used by a protected declaration changed: '+rid)
-        dependencies=set(definition.get('depends_on',[]))-used_definitions
-        used_definitions.update(dependencies)
-        pending.extend(dependencies)
 
 
 def prior_versions(binding,root):
@@ -468,6 +461,8 @@ def global_author_prompt(owner, *, revision):
             'Keep routine calculations local. Record the shared witnesses, sets, parameters and scope at drafted boundaries. '
             'Preserve the complete target, original H, parameters and foundation material. You own the intermediate statements and edges. '
             'Use the NL0 specification and proposition fields, including nontrivial M/E source evidence. '
+            'Register the definitions used anywhere in the proof in spec.definitions. In P.definitions and P.objects list '
+            'only what is needed to state and interpret the target itself. Attach proof-only definitions to the N and R that use them. '
             'Write the mathematical claim in statement. For source uses add usage.references with '
             'document (exact inputs/ path) and locator (e.g. Lemma 2.1). The controller derives usage.inferences from the graph edges. '
             'Supply id, inputs, output and definitions for each inference. Include proof_outline keyed by the actual R IDs. '
@@ -537,7 +532,7 @@ def global_stage(job, budget, *, owner, previous=None, findings=None, foundation
         roots=[]
         for old,_ in versions:
             prior_graphs.append(old)
-            spec={k:old['spec'][k] for k in (*ORIGINAL_FIELDS,'definitions')}
+            spec={k:old['spec'][k] for k in ORIGINAL_FIELDS}
             props=[p for p in old['graph']['propositions'] if p['id']=='P' or p['id'].startswith(('H','E','M'))]
             saved={'spec':spec,'graph':{'propositions':props,**{k:v for k,v in old['graph'].items() if k=='foundation_ports'}}}
             if saved not in roots:roots.append(saved)

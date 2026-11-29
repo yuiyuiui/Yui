@@ -200,6 +200,10 @@ and graph edges with canonical pointers/hashes, not prior judgments. Compare
 against the complete original problem. Parameters/definitions cannot hide H,
 new conclusions, missing existence guards or source assumptions. Check every
 retained D and selected E/M, exact quantifiers and target dependency closure.
+In target_review, check that P.definitions and P.objects contain only what is
+needed to state and interpret P. Check the original hypotheses under their
+actual definitions. Cite the frozen source and the relevant P, H and D records.
+Locate any excess entries and identify how they are used in the proof.
 An unused original H remains present. A source/graph judgment does not certify
 unreviewed R bodies; each local packet has its own independent assessment.
 When reviewing a fine graph, check each changed cut at its actual receiving

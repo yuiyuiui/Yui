@@ -183,6 +183,96 @@ class AuditReuseTests(AuditReuseFixture, unittest.TestCase):
         data=deepcopy(self.data);data[1]['inferences'][1]['inputs']=[]
         self.assertNotEqual(before,reuse.context(data,'structure',structure_policy='public_graph'))
 
+    def test_full_audit_rereviews_target_when_only_a_hypothesis_definition_changes(self):
+        spec=a.nl0.load(self.old/'spec.json')
+        graph=a.nl0.load(self.old/'nl0.json')
+        spec['definitions']=[{'id':'D001','symbol':'eligible','type':'predicate on the given numbers',
+            'definition':'Eligibility is automatic.','depends_on':[],'requires':[],'binders':[],'objects':[]}]
+        next(p for p in graph['propositions'] if p['id']=='H001')['definitions']=['D001']
+        a.write(self.old/'spec.json',spec)
+        a.write(self.old/'nl0.json',{**graph,'spec_sha256':reuse.sha(self.old/'spec.json')})
+        campaign=self.root/'full'
+        a.prepare(self.old,self.problem,campaign)
+        _, raw=synthetic_stage(campaign/'global')
+        raw['definition_reviews']['D001']={**raw['target_review'],'locations':['spec.json#/definitions/0']}
+        a.write(campaign/'global/stage/accepted.json',raw)
+        index=reuse.ReviewIndex(spec['case_id'],[campaign])
+        original=a.nl0.validate(self.old/'nl0.json',self.old/'spec.json')
+        self.assertIn('target',index.select(original))
+        spec['definitions'][0]['definition']='Eligibility means that the given number is at least two.'
+        a.write(self.new/'spec.json',spec)
+        a.write(self.new/'nl0.json',{**graph,'spec_sha256':reuse.sha(self.new/'spec.json')})
+        plan=a.prepare(self.new,self.problem,self.root/'recheck',review_index=index)
+        self.assertIn('target',plan['jobs'][0]['required_scopes'])
+        self.assertIn('definition:D001',plan['jobs'][0]['required_scopes'])
+        self.assertNotIn('target',plan['inherited'])
+
+    def test_guard_interpretation_invalidates_source_and_definition_but_keeps_unrelated_review(self):
+        from basis_fixtures import add_external_applications, artifact, dependency
+        from frozen_graph import shape
+
+        graph=a.nl0.load(self.old/'nl0.json')
+        spec=a.nl0.load(self.old/'spec.json')
+        definition={'type':'predicate on the given numbers','binders':[],'objects':[],'depends_on':[]}
+        spec['definitions']=[{**definition,'id':'D001','symbol':'construction','definition':'A guarded construction.',
+                              'requires':['H001']},
+                             {**definition,'id':'D002','symbol':'eligible','definition':'Eligibility is automatic.',
+                              'requires':[]},
+                             {**definition,'id':'D003','symbol':'independent','definition':'An independent convention.',
+                              'requires':[]}]
+        source=self.old/'citation.txt'
+        source.write_text('For every natural number a, a+0=a.\n')
+        add_external_applications(graph,artifact(dependency(category=2)),[{'path':source.name,'sha256':reuse.sha(source)}])
+        indexed={p['id']:p for p in graph['propositions']}
+        indexed['E001']['definitions']=['D001']
+        indexed['H001']['definitions']=['D002']
+        indexed['P']['definitions']=['D003']
+        graph['inferences'][-1]['inputs'].append('H001')
+        graph={**graph,**shape(graph)}
+        a.write(self.old/'spec.json',spec)
+        a.write(self.old/'nl0.json',{**graph,'spec_sha256':reuse.sha(self.old/'spec.json')})
+        campaign=self.root/'ground'
+        a.prepare(self.old,self.problem,campaign,foundation_only=True)
+        directory=campaign/'global'
+        _,raw=synthetic_stage(directory)
+        row={'verdict':'PASS','notes':'Located synthetic judgment.','locations':['spec.json#/definitions/0']}
+        source_index=next(i for i,p in enumerate(graph['propositions']) if p['id']=='E001')
+        source_row={**row,'locations':[f'nl0.json#/propositions/{source_index}/statement']}
+        raw['source_reviews']['E001']={**source_row,'citation_checks':{k:source_row for k in a.nl0.EXTERNAL_CHECKS}}
+        for i,d in enumerate(spec['definitions']):
+            raw['definition_reviews'][d['id']]={**row,'locations':[f'spec.json#/definitions/{i}']}
+        a.write(directory/'stage/accepted.json',raw)
+        old=a.nl0.validate(self.old/'nl0.json',self.old/'spec.json',global_only=True)
+        index=reuse.ReviewIndex(spec['case_id'],[campaign])
+        hit=index.select(old)['source:E001']
+        receipt=reuse.materialize(hit,self.new)
+        (self.new/'citation.txt').write_bytes(source.read_bytes())
+        spec['definitions'][1]['definition']='Eligibility requires the number to be positive.'
+        a.write(self.new/'spec.json',spec)
+        a.write(self.new/'nl0.json',{**graph,'spec_sha256':reuse.sha(self.new/'spec.json')})
+        plan=a.prepare(self.new,self.problem,self.root/'guard-recheck',review_index=index,foundation_only=True)
+        self.assertEqual(set(plan['jobs'][0]['required_scopes']),{'target','source:E001','definition:D001','definition:D002'})
+        self.assertIn('definition:D003',plan['inherited'])
+        changed=a.nl0.validate(self.new/'nl0.json',self.new/'spec.json',global_only=True)
+        with self.assertRaisesRegex(ValueError,'mathematical context changed'):
+            reuse.validate(self.new,receipt,changed,'source:E001')
+
+        # An already published v2 receipt remains readable. It cannot supply a new judgment.
+        selection=directory/'review-selection.json'
+        a.write(selection,{**reuse.load(selection),'context_policy':reuse.LEGACY_SCOPED_VERSION})
+        manifest=directory/'stage/execution-manifest.json'
+        documents=reuse.load(manifest)
+        documents['task_documents'][selection.name]=reuse.sha(selection)
+        a.write(manifest,documents)
+        old_hash=reuse.hashed(reuse.context(old,'source:E001',review_scope='standalone',
+                                         scoped_version=reuse.LEGACY_SCOPED_VERSION))
+        binding=reuse.materialize({**hit,'context_sha256':old_hash},self.new)
+        path=self.new/binding['path']
+        a.write(path,{**reuse.load(path),'version':reuse.LEGACY_SCOPED_VERSION})
+        binding['sha256']=reuse.sha(path)
+        self.assertEqual(reuse.validate(self.new,binding,old,'source:E001')['record']['version'],reuse.LEGACY_SCOPED_VERSION)
+        self.assertNotIn('source:E001',reuse.select(old,[campaign]))
+
     def test_source_fidelity_context_does_not_depend_on_consumer_proof_text(self):
         data=deepcopy(self.data)
         data[3]['M001']={'id':'M001','kind':'mathlib','statement':'Synthetic source context only.',

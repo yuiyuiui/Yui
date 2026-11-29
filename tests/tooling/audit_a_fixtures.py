@@ -38,6 +38,7 @@ def synthetic_stage(directory, *, global_verdict='PASS', local_verdict='PASS'):
             if 'target' not in scopes:raw.pop('target_review')
             if 'structure' not in scopes:raw.pop('structure_review')
         docs={name:reuse.sha(directory/name) for name in ['spec.json','nl0.json']}
+        if selected.is_file():docs[selected.name]=reuse.sha(selected)
     exposure={'status':'NATIVE-CODEX-CONTEXT-CHECK-PASSED','configured_model':__import__('native_carrier').MODEL,'errors':[]}
     result={'status':'ACCEPTED','execution_health':'NO_RECORDED_FAULT','usage':{'complete':True},'exposure':exposure,'temporary_workspace_removed':True}
     for name,value in [('accepted.json',raw),('result.json',result),('exposure-audit.json',exposure),
@@ -59,8 +60,10 @@ class AuditReuseFixture:
             directory=self.campaign/job['id'];stage=directory/'stage';stage.mkdir()
             row={'verdict':'PASS','notes':'SYNTHETIC inheritance test judgment, not a mathematical audit.','locations':['/inference/argument']}
             if job['library']:
-                raw={'target_review':row,'structure_review':row,'definition_reviews':{},'source_reviews':{},'findings':[]}
-                docs={name:reuse.sha(directory/name) for name in ['spec.json','nl0.json']}
+                raw={'target_review':{**row,'locations':['spec.json#/full_target']},
+                     'structure_review':{**row,'locations':['nl0.json#/inferences']},
+                     'definition_reviews':{},'source_reviews':{},'findings':[]}
+                docs={name:reuse.sha(directory/name) for name in ['spec.json','nl0.json','review-selection.json']}
             else:
                 packet=a.nl0.load(directory/'packet.json')
                 raw={'inference':job['id'],'packet_sha256':packet['packet_sha256'],'verdict':'PASS',

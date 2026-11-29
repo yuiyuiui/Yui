@@ -106,6 +106,68 @@ class WorkingGraphTests(unittest.TestCase):
         checked,_=graph_repair.attach_input({'spec':spec,'graph':graph},outline,edit,0)
         self.assertEqual([row['id'] for row in graph_repair.context(checked)['R002'][2]],['D001','D002'])
 
+    def test_target_inventory_and_core_definition_repair_remain_valid_in_later_graphs(self):
+        import audit_a_campaign as audit
+
+        spec, graph = (nl0.load(self.source/name) for name in ('spec.json','nl0.json'))
+        spec['definitions']=[{'id':did,'symbol':symbol,'definition':statement,'type':'natural number',
+                              'requires':[],'depends_on':[],'binders':[],'objects':[]}
+            for did,symbol,statement in [('D016','aux','An auxiliary value.'),('D027','u','A value representing a.')]]
+        props=fg.indexed(graph['propositions'])
+        props['P']['definitions']=['D016','D027']
+        props['P']['objects']+=['aux','u']
+        props['N001']['definitions']=['D016']
+        docs={'problem.md':'Given a=b, derive a+0=b.'}
+        spec['hypotheses'][0]['origin']='problem.md:1'
+        with tempfile.TemporaryDirectory() as raw:
+            root=Path(raw).resolve()
+            job={'root':str(root)}
+            problem=root/'problem'
+            problem.mkdir()
+            (problem/'problem.md').write_text(docs['problem.md'])
+
+            def submit(number, spec, graph, previous=None, earlier=()):
+                stage=root/f'global-graphs/{number:04d}/stage/case'
+                inputs=dict(docs)
+                if previous:
+                    inputs.update({'prior-global.json':json.dumps(fg.read_working(previous)),
+                                   'protected-roots.json':json.dumps(earlier)})
+                author=fg.AuthorContract(stage,inputs,spec['case_id'],fg.DIRECT)
+                author(deepcopy({'spec':spec,**fg.shape(graph),
+                    'proof_outline':support.elementary_outline(graph['inferences'])}))
+                return fg.select(job,fg.checked_receipt(stage,fg.DIRECT,previous=previous),previous=previous)
+
+            first=submit(1,spec,graph)
+            original=fg.read_working(first)
+            props['P']['definitions'].remove('D016')
+            props['P']['objects'].remove('aux')
+            spec['definitions'][0]['definition']='The auxiliary zero.'
+            spec['definitions'][1]['definition']='The value of the given parameter a.'
+            second=submit(2,spec,graph,first)
+            revised=fg.read_working(second)
+            self.assertEqual(fg.indexed(revised['graph']['propositions'])['N001']['definitions'],['D016'])
+            self.assertEqual(fg.indexed(revised['graph']['propositions'])['P']['definitions'],['D027'])
+            self.assertEqual(fg.read_working(first),original)
+            early=audit.prepare(Path(second['path']).parent,problem,root/'early',foundation_only=True)
+            self.assertIn('definition:D027',early['jobs'][0]['required_scopes'])
+            self.assertNotIn('definition:D016',early['jobs'][0]['required_scopes'])
+
+            author=fg.AuthorContract(root/'written',{
+                **docs,fg.ASSIGNED:json.dumps(revised),
+                fg.graph_outline.FILENAME:json.dumps(fg.read_outline(nl0.load(second['path']))),
+            },spec['case_id'],fg.LOCAL,require_refinement=False)
+            author({'local_proofs':[{k:r[k] for k in ('id',*fg.BODY_FIELDS)} for r in graph['inferences']]})
+            full=audit.prepare(author.directory,problem,root/'full')
+            self.assertIn('definition:D016',full['jobs'][0]['required_scopes'])
+
+            graph['inferences'][-1]['inputs'].append('H001')
+            third=submit(3,spec,graph,second,earlier=(original,))
+            self.assertEqual(fg.read_working(third)['spec']['definitions'],revised['spec']['definitions'])
+            weakened=deepcopy(spec)
+            weakened['full_target']='True.'
+            with self.assertRaisesRegex(ValueError,'SOURCE_CHANGE_REQUIRES_USER'):
+                submit(4,weakened,graph,third,earlier=(original,revised))
+
     def test_both_entry_prompts_preserve_source_scope_and_revisions_keep_valid_claims(self):
         for owner in (fg.DIRECT,fg.BASIS):
             with self.subTest(owner=owner):

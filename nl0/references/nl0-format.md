@@ -115,6 +115,14 @@ Every proposition has `id`, `kind`, the complete `statement`, `definitions`
   statement, from frozen parameters/primitives, referenced D closure or these
   binders. A D also has these fields for its defining expression.
 
+`spec.definitions` holds the definitions used anywhere in the proof.
+`P.definitions` and `P.objects` list only what is needed to state and interpret
+the target proposition. Register proof-only notation and constructions on the
+internal `N` statements and `R` inferences that use them. Graph revisions can
+correct these definitions and inventories while preserving the frozen original
+target, hypotheses and foundation statements. Audit A checks their meaning
+and reviews definitions used only in the proof as part of the complete graph.
+
 These are inventories, not a parser-generated list. Audit A must find omitted
 objects by reading actual prose/formulas. Export all formulas and conditions;
 another N ID or an original equation number cannot replace their content.
