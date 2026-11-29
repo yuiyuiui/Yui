@@ -237,10 +237,26 @@ class OwnerObservationTests(unittest.TestCase):
         blocker = progress['longest_blocker']
         self.assertEqual((blocker['task'],blocker['seconds'],blocker['last_target_check_age_seconds']),('T035',720,2520))
         self.assertEqual(blocker['waiting_on'],[{'task_id':'H003','activity':'LEAN_CHECKING'}])
-        self.assertIn('collect',blocker['next_action'])
+        self.assertIn('Wait for a helper result',blocker['next_action'])
         del tasks['T040']['finished_at_utc']
         self.assertIsNone(owner.progress(state,observed=instant,identity_matches=True,
             process_error=None,state_error=None)['passed_last_10m'])
+
+    def test_finished_helper_is_ready_when_its_receipt_is_recorded(self):
+        instant = datetime.now(timezone.utc)
+        rows = {'T031': {'activity': 'WAITING_FOR_HELPER', 'activity_since_utc': instant.isoformat(),
+                         'waiting_for_helpers': ['private-helper']}}
+        helper = {'helper_id': 'H003', 'state': 'FINISHED'}
+        tasks = {**rows, 'private-helper': helper}
+
+        pending = owner.longest_blocker(rows, tasks, instant)
+        self.assertEqual(pending['waiting_on'], [{'task_id': 'H003', 'activity': 'WAITING_FOR_RESULT'}])
+        self.assertIn('Wait for a helper result', pending['next_action'])
+
+        helper['private_result'] = {'path': str(self.run/'result-001.json'), 'sha256': 'a' * 64}
+        ready = owner.longest_blocker(rows, tasks, instant)
+        self.assertEqual(ready['waiting_on'], [{'task_id': 'H003', 'activity': 'RESULT_READY'}])
+        self.assertIn('collect', ready['next_action'])
 
     def test_stale_or_unreadable_snapshot_exposes_a_gap(self):
         old = (datetime.now(timezone.utc)-timedelta(minutes=1)).isoformat()

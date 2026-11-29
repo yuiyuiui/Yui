@@ -223,10 +223,16 @@ def longest_blocker(rows, tasks, instant):
         longest = {'task':key,'activity':kind,'seconds':age,'next_action':BLOCKER_ACTIONS[kind],
                    'last_target_check_age_seconds':seconds_since(instant,check.get('at_utc'))}
         if kind == 'WAITING_FOR_HELPER':
-            longest['waiting_on'] = [
-                {'task_id':tasks.get(child,{}).get('helper_id',child),
-                 'activity':activity(tasks.get(child,{})) or 'UNKNOWN'}
-                for child in row.get('waiting_for_helpers',[])]
+            waiting_on = []
+            for child_id in row.get('waiting_for_helpers', []):
+                child = tasks.get(child_id, {})
+                status = activity(child) or 'UNKNOWN'
+                if status == 'FINISHED':
+                    status = 'WAITING_FOR_RESULT'
+                waiting_on.append({'task_id': child.get('helper_id', child_id), 'activity': status})
+            longest['waiting_on'] = waiting_on
+            if not any(child['activity'] == 'RESULT_READY' for child in waiting_on):
+                longest['next_action'] = 'Wait for a helper result to be published.'
         elif kind == 'REMOTE_RETRY_WAIT':
             longest['retry_reason'] = row.get('remote_retry_reason')
             longest['retry_number'] = row.get('remote_retry_number')

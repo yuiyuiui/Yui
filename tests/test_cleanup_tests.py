@@ -54,6 +54,17 @@ class CleanupTests(unittest.TestCase):
         self.processes.append(process)
         return process
 
+    def test_only_execution_status_accepts_a_large_record(self):
+        status = self.output/'execution-status.json'
+        record = {'tasks': {'T031': {'diagnostic': 'x' * (3 * 1024 * 1024)}}}
+        status.write_text(json.dumps(record))
+        ownership = self.output/'case-process.json'
+        ownership.write_text('{}' + ' ' * 1_999_999)
+
+        self.assertEqual(c.load(status), record)
+        with self.assertRaisesRegex(ValueError, 'Oversized ownership record'):
+            c.load(ownership)
+
     def test_preview_then_stop_real_owner_and_child_preserving_inputs_and_unrelated_process(self):
         owner,row=self.start_owner()
         unrelated=self.idle_process()

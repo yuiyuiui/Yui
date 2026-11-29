@@ -51,7 +51,8 @@ def matching(record, table):
 
 
 def load(path):
-    if path.stat().st_size > 2_000_000:
+    limit = 16 * 1024 * 1024 if path.name == 'execution-status.json' else 2_000_000
+    if path.stat().st_size > limit:
         raise ValueError('Oversized ownership record: '+str(path))
     return json.loads(path.read_text())
 
