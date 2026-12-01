@@ -59,6 +59,73 @@ class WorkflowPolicyTests(unittest.TestCase):
         self.assertEqual(f.accepted(directory),row)
         self.assertEqual(a.json.loads((directory/'stage/result.json').read_text()),row)
 
+    def test_native_unknown_stream_disconnect_needs_the_exact_resume_receipt(self):
+        from copy import deepcopy
+        from execution_health import known_transport_recovery
+
+        directory,row=self.submitted_fixture()
+        stage=directory/'stage'
+        incident='recorded-disconnect'
+        receipt=stage/'error-incidents'/f'{incident}.json'
+        receipt.parent.mkdir()
+        error={'code':'native_unknown_error','codexErrorInfo':'other',
+               'message':'stream disconnected before completion: The request ended early.'}
+        row.update(mode='nl0-local-authoring',stage_log_path=str(stage),native_thread_id='same-thread',
+            execution_health='FAULT',transport='native-codex-stdio-v1',
+            transport_health={'status':'FAULT','faults':[{'kind':'NATIVE_PROVIDER_ERROR','details':error}],
+                              'uncertainty':[]})
+        resume={'incident':incident,'state':'RESUMED','resumable':True,'resumed_at_utc':'2026-11-30T08:20:23+00:00',
+                'fault':{'category':'model_unknown'},'logs':str(stage),'stage':row['mode'],
+                'checkpoint':{'thread_id':row['native_thread_id'],'turn_id':'interrupted-turn'},
+                'error':error,'control':{'incident':incident,'action':'resume'}}
+
+        def store(value, *, bind_receipt=True):
+            a.write(receipt,value)
+            if bind_receipt:
+                row['error_pauses']=[a.bind(receipt)]
+            a.write(stage/'result.json',row)
+
+        store(resume)
+        ready=f.nl0_artifact_for_audit(directory)
+        self.assertTrue(ready['author_artifact_ready_for_audit'])
+        self.assertFalse(ready['author_timing_qualified'])
+
+        archive=self.root/'archived-execution';archive.mkdir()
+        shutil.copyfile(receipt,archive/(a.bind(receipt)['sha256']+'.json'))
+        self.assertTrue(known_transport_recovery(row,archived=(archive,stage/'result.json')))
+
+        for mutation in (
+            {'state':'PAUSED_ERROR'}, {'logs':str(stage.with_name('other-stage'))},
+            {'stage':'audit-a-global'}, {'checkpoint':{'thread_id':'other-thread'}},
+            {'error':{**error,'message':error['message']+' Different interruption.'}},
+        ):
+            with self.subTest(mutation=mutation):
+                store({**resume,**mutation})
+                with self.assertRaisesRegex(StageFailure,'disclosed recovered transport'):
+                    f.nl0_artifact_for_audit(directory)
+
+        store(resume)
+        store({**resume,'resumable':False},bind_receipt=False)
+        with self.assertRaisesRegex(StageFailure,'disclosed recovered transport'):
+            f.nl0_artifact_for_audit(directory)
+        receipt.unlink()
+        with self.assertRaisesRegex(StageFailure,'disclosed recovered transport'):
+            f.nl0_artifact_for_audit(directory)
+
+        unrelated=deepcopy(row)
+        for details in ({**error,'message':'Unknown provider error.'},
+                        {**error,'code':'local_protocol_rejected'}):
+            row['transport_health']['faults'][0]['details']=details
+            store({**resume,'error':details})
+            with self.assertRaisesRegex(StageFailure,'disclosed recovered transport'):
+                f.nl0_artifact_for_audit(directory)
+        store(resume)
+        unrelated['error_pauses']=row['error_pauses']
+        unrelated['local_protocol_fault']={'reason':'synthetic protocol rejection'}
+        a.write(stage/'result.json',unrelated)
+        with self.assertRaisesRegex(StageFailure,'disclosed recovered transport'):
+            f.nl0_artifact_for_audit(directory)
+
     def test_incomplete_or_faulted_sources_cannot_bypass_first_a_eligibility(self):
         directory,original=self.submitted_fixture()
         import copy

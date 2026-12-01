@@ -55,25 +55,45 @@ def known_transport_recovery(result, *, archived=None):
             or not __import__('run_resources').safe_stage_workspace(result,archived=archived)):return False
     transport=result.get('transport_health',{});faults=transport.get('faults',[])
     if transport.get('status')!='FAULT' or not faults:return False
-    def explicitly_resumed(category=None):
+    def explicitly_resumed(category, details):
         import hashlib
         for row in result.get('error_pauses',[]):
             try:
                 path=Path(row['path']) if archived is None else archived[0]/(row['sha256']+'.json')
                 raw=path.read_bytes();value=json.loads(raw)
-                if (hashlib.sha256(raw).hexdigest()==row['sha256'] and value.get('state')=='RESUMED'
+                if not (hashlib.sha256(raw).hexdigest()==row['sha256'] and value.get('state')=='RESUMED'
                         and value.get('control',{}).get('incident')==value.get('incident')
                         and value.get('control',{}).get('action')=='resume'
-                        and value.get('fault',{}).get('category') in {'model_auth','model_balance','model_quota','model_request_rejected'}
-                        and (category is None or value['fault']['category']==category)):
+                        and value.get('fault',{}).get('category')==category):
+                    continue
+                if category in {'model_auth','model_balance','model_quota','model_request_rejected'}:
                     return True
-            except (OSError,ValueError,KeyError):continue
+                if (category!='model_unknown' or result.get('local_protocol_fault')
+                        or details.get('code')!='native_unknown_error' or details.get('codexErrorInfo')!='other'
+                        or not str(details.get('message','')).startswith('stream disconnected before completion:')
+                        or value.get('error')!=details or not value.get('stage') or value['stage']!=result.get('mode')
+                        or value.get('resumable') is not True or not value.get('resumed_at_utc')):
+                    continue
+                checkpoint=value.get('checkpoint',{})
+                if (not checkpoint.get('turn_id') or not checkpoint.get('thread_id')
+                        or checkpoint['thread_id']!=result.get('native_thread_id')):
+                    continue
+                original=Path(value['logs']);current=Path(result['stage_log_path'])
+                if original==current:
+                    return True
+                # A continued run can move the stage and receipt together, retaining the original receipt bytes.
+                relative=original.relative_to(value['root'])
+                if (relative.parts and current.parts[-len(relative.parts):]==relative.parts
+                        and Path(row['path'])==current/'error-incidents'/(value['incident']+'.json')):
+                    return True
+            except (OSError,ValueError,KeyError,TypeError):continue
         return False
     if result.get('transport')!='native-codex-stdio-v1':return False
     for row in faults:
         if row.get('kind')!='NATIVE_PROVIDER_ERROR':return False
-        diagnosis=remote_retry.diagnose(row.get('details'))
-        if not diagnosis['retryable'] and not explicitly_resumed(diagnosis['category']):return False
+        details=row.get('details')
+        diagnosis=remote_retry.diagnose(details)
+        if not diagnosis['retryable'] and not explicitly_resumed(diagnosis['category'],details):return False
     return not transport.get('uncertainty')
 
 
