@@ -24,6 +24,8 @@ FOUNDATION_FINDINGS = 'foundation-findings.json'
 REFINEMENT_BASE = 'refinement-base.json'
 REFINEMENT_FINDINGS = 'refinement-findings.json'
 PRIOR_OUTLINE = 'prior-proof-outline.json'
+SELECTED_REFERENCE = 'selected-graph-reference.json'
+REVISION_BASE = 'revision-base.json'
 DIRECT = 'nl0-global'
 BASIS = 'nl0-global-from-basis'
 LOCAL = 'nl0-local-authoring'
@@ -130,9 +132,10 @@ class AuthorContract(NL0Contract):
         self.expected_inputs = [r for r in self.expected_inputs if Path(r['path']).name not in
             {ASSIGNED,graph_outline.FILENAME,PRIOR_OUTLINE,'numbered-basis-graph.json','protected-roots.json',
              'prior-global.json','global-findings.json','baseline.json','repair-obligations.json',FOUNDATION_FINDINGS,
-             REFINEMENT_BASE,REFINEMENT_FINDINGS}]
+             SELECTED_REFERENCE,REVISION_BASE,REFINEMENT_BASE,REFINEMENT_FINDINGS}]
         self.phase = phase
-        self.prior = json.loads(documents['prior-global.json']) if 'prior-global.json' in documents and phase!=LOCAL else None
+        prior = documents.get(SELECTED_REFERENCE,documents.get('prior-global.json'))
+        self.prior = json.loads(prior) if prior and phase!=LOCAL else None
         self.prior_graphs=[self.prior] if self.prior else []
         self.earlier=json.loads(documents.get('protected-roots.json','[]'))
         self.frozen = json.loads(documents[ASSIGNED]) if phase==LOCAL else None
@@ -448,7 +451,7 @@ def prior_versions(binding,root):
         binding=record.get('previous')
 
 
-def global_author_prompt(owner, *, revision):
+def global_author_prompt(owner, *, revision, foundation_retry=False):
     from graph_repair import RULE
     from nl0_author import NATURAL_GRANULARITY
 
@@ -488,11 +491,23 @@ def global_author_prompt(owner, *, revision):
                  'inference_definitions and proof_outline so the given statements and dependencies carry through verbatim. '
                  'Use a full submission for a source-backed change to the route or its inference boundaries. '
                  'For each change identify the actual source step and consumer. In a changed inference, list its direct B IDs in basis. '
-                 'Use rename_foundations (B ID to new graph ID) to rename all uses together. On revisions, start with '
-                 'the prior working labels. Omit case_id; the controller fills it. ')
+                 'Use rename_foundations (B ID to new graph ID) to rename all uses together. Keep the controller-owned '
+                 'foundation labels unless an explicit rename is needed. Omit case_id; the controller fills it. ')
+        if foundation_retry:
+            prompt+=(' Use the full submission if the latest candidate already revised the numbered seed. '
+                     'Carry its changes forward along with this round\'s repair.')
     else:
         prompt+='Submit spec, propositions and inferences. Direct conditional external sources remain available.'
-    if revision:
+    if foundation_retry:
+        editing=('Use revision-base.json as your editing base. It is the latest candidate returned by foundations review. '
+                 'Use its proof-outline.json if supplied and address the findings in foundation-findings.json. '
+                 'Keep definitions and sources untouched unless a finding or a necessary mathematical dependency requires changing them. '
+                 'Preserve the actual target and original H.')
+        if revision:
+            editing+=(' Use selected-graph-reference.json only to locate the earlier global findings in their original graph. '
+                      'Carry forward the repairs already made in revision-base.json.')
+        prompt=editing+'\n\n'+prompt
+    elif revision:
         prompt+=(' Repair the located global findings in the supplied prior version. Preserve the original target and H. '
                  'Reuse prior outline entries whose inference and source ranges still apply.')
     return prompt
@@ -523,8 +538,8 @@ def global_stage(job, budget, *, owner, previous=None, findings=None, foundation
         versions=prior_versions(previous,Path(job['root']).resolve())
         latest,prior_record=next(versions)
         prior_graphs.append(latest)
-        write(inputs/'prior-global.json',latest)
-        if 'outline' in prior_record:
+        write(inputs/(SELECTED_REFERENCE if foundation_feedback else 'prior-global.json'),latest)
+        if not foundation_feedback and 'outline' in prior_record:
             copy_input(Path(prior_record['outline']['path']),inputs/PRIOR_OUTLINE)
         roots=[]
         for old,_ in versions:
@@ -538,18 +553,20 @@ def global_stage(job, budget, *, owner, previous=None, findings=None, foundation
     if foundation_feedback:
         binding, issues = foundation_feedback[-1]
         rejected=read_receipt(binding)
-        write(inputs/FOUNDATION_FINDINGS,{'rejected_working_graph':rejected,'issues':issues})
-        prior_graphs.extend(read_receipt(ref) for ref,_ in foundation_feedback)
+        rejected_record=nl0.load(binding['path'])
+        write(inputs/REVISION_BASE,rejected)
+        if 'outline' in rejected_record:
+            write(inputs/graph_outline.FILENAME,read_outline(rejected_record))
+        write(inputs/FOUNDATION_FINDINGS,{'issues':issues})
+        prior_graphs.extend(read_receipt(ref) for ref,_ in foundation_feedback[:-1])
+        prior_graphs.append(rejected)
     if owner==BASIS:
         registry=nl0.load(inputs/'basis-registry.json')
         numbered,labels=basis.basis_graph.handoff().numbered_seed(registry,latest['graph'] if previous else None)
         write(inputs/'numbered-basis-graph.json',{'version':basis.basis_graph.handoff().VERSION,
               'labels':labels,'graph':numbered})
     manifest(inputs)
-    prompt=global_author_prompt(owner,revision=previous is not None)
-    if foundation_feedback:
-        prompt+=(' Read foundation-findings.json for the independent preflight findings on the last candidate. '
-                 'Correct the cited source use or target transcription before local proof writing. Preserve the actual target.')
+    prompt=global_author_prompt(owner,revision=previous is not None,foundation_retry=bool(foundation_feedback))
     stage=ArtifactStage(attempt/'stage',prompt,
                         phase=owner,kind='nl0',case_id=job['case'],
                         inputs=inputs/'inputs.json',budget=budget,timeout=stage_seconds(budget))
@@ -559,8 +576,7 @@ def global_stage(job, budget, *, owner, previous=None, findings=None, foundation
         prior_graph=read_working(previous)['graph']
         evidence(Path(prior_record['graph']['path']).parent,prior_graph,stage.validator.directory)
     if foundation_feedback:
-        record=nl0.load(binding['path'])
-        evidence(Path(record['graph']['path']).parent,rejected['graph'],stage.validator.directory)
+        evidence(Path(rejected_record['graph']['path']).parent,rejected['graph'],stage.validator.directory)
     from role_sessions import Sessions
     owner_sessions=Sessions()
     with owner_sessions.use(owner):

@@ -50,6 +50,58 @@ class WorkingGraphTests(unittest.TestCase):
         self.seed=self.registry['global_graph']
         self.source=support.TESTS/'fixtures/closed-addition'
 
+    def test_foundation_retry_presents_the_latest_candidate_but_checks_against_the_selected_graph(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        class InputsPrepared(Exception):
+            pass
+
+        spec, graph = (nl0.load(self.source/name) for name in ('spec.json','nl0.json'))
+        graph=fg.shape(graph)
+        outline=support.elementary_outline(graph['inferences'])
+        with tempfile.TemporaryDirectory() as raw:
+            root=Path(raw).resolve()
+            problem=root/'problem';problem.mkdir()
+            docs={'problem.md':'Given a=b, derive a+0=b.'}
+            (problem/'problem.md').write_text(docs['problem.md'])
+            job={'root':str(root),'case':spec['case_id']}
+
+            def candidate(number, origin, proof_outline, previous=None):
+                directory=root/'global-graphs'/number/'stage/case'
+                proposed=deepcopy(graph)
+                proposed['propositions'][1]['origin']=origin
+                author=fg.AuthorContract(directory,docs,spec['case_id'],fg.DIRECT)
+                author({'spec':deepcopy(spec),**proposed,'proof_outline':deepcopy(proof_outline)})
+                return fg.checked_receipt(directory,fg.DIRECT,previous=previous)
+
+            previous=fg.select(job,candidate('0001','Earlier selected argument.',outline))
+            old_rejection=candidate('0002','Previously rejected argument.',outline,previous)
+            revised_outline=deepcopy(outline)
+            revised_outline['R001']['steps'][0]['conclusion']='b=a by symmetry with both variables fixed.'
+            latest=candidate('0003','Use the corrected hypothesis in the latest argument.',revised_outline,previous)
+            findings={'issues':[{'consumer':'R001','explanation':'Original selected-graph finding.'}]}
+            last_issues=[{'subject':'P','explanation':'Latest target review finding.'}]
+
+            def prepare_stage(logs, prompt, *, phase, kind, case_id, inputs, **kwargs):
+                documents={row['id']:(inputs.parent/row['path']).read_text() for row in nl0.load(inputs)['inputs']}
+                self.assertNotIn('prior-global.json',documents)
+                self.assertNotIn(fg.PRIOR_OUTLINE,documents)
+                self.assertIn('Use revision-base.json as your editing base',prompt)
+                self.assertEqual(json.loads(documents['revision-base.json']),fg.read_receipt(latest))
+                self.assertEqual(json.loads(documents[fg.graph_outline.FILENAME]),fg.read_outline(nl0.load(latest['path'])))
+                self.assertEqual(json.loads(documents[fg.FOUNDATION_FINDINGS]),{'issues':last_issues})
+                self.assertEqual(json.loads(documents['global-findings.json']),findings)
+                validator=fg.AuthorContract(logs/'case',documents,case_id,phase)
+                self.assertEqual(validator.prior,fg.read_working(previous))
+                self.assertEqual(validator.outline_documents(),docs)
+                raise InputsPrepared
+
+            with (patch('basis.problem_inputs',return_value=problem),
+                  patch('clean_stage.ArtifactStage',side_effect=prepare_stage),self.assertRaises(InputsPrepared)):
+                fg.global_stage(job,SimpleNamespace(execution=None),owner=fg.DIRECT,previous=previous,findings=findings,
+                    foundation_feedback=[(old_rejection,[]),(latest,last_issues)])
+
     def test_local_input_only_edit_preserves_other_drafts_and_checks_revision(self):
         spec, graph = (nl0.load(self.source/name) for name in ('spec.json','nl0.json'))
         graph = {**graph,**fg.shape(graph)}
