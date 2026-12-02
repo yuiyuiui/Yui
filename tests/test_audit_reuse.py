@@ -207,6 +207,72 @@ class AuditReuseTests(AuditReuseFixture, unittest.TestCase):
         self.assertIn('definition:D001',plan['jobs'][0]['required_scopes'])
         self.assertNotIn('target',plan['inherited'])
 
+    def test_foundation_target_reuses_canonical_evidence_but_rereviews_changed_assumptions(self):
+        from frozen_graph import shape
+
+        spec=a.nl0.load(self.old/'spec.json')
+        graph=shape(a.nl0.load(self.old/'nl0.json'))
+        graph.update(format_version=2,case_id=spec['case_id'])
+        problem=self.problem/'problem.md'
+        problem.write_text(spec['full_target']+'\n')
+        spec['inputs']=[{'path':problem.name,'sha256':reuse.sha(problem)}]
+        definition={'type':'predicate on natural numbers','requires':[],'binders':[],'objects':[]}
+        spec['definitions']=[
+            {**definition,'id':'D001','symbol':'admissible','definition':'The number is eligible.',
+             'depends_on':['D002']},
+            {**definition,'id':'D002','symbol':'eligible','definition':'The number is at least one.',
+             'depends_on':[]},
+        ]
+        graph['propositions'][0]['definitions']=['D001']
+
+        def save(directory, spec, graph):
+            (directory/problem.name).write_bytes(problem.read_bytes())
+            a.write(directory/'spec.json',spec)
+            a.write(directory/'nl0.json',{**graph,'spec_sha256':reuse.sha(directory/'spec.json')})
+            return a.nl0.validate(directory/'nl0.json',directory/'spec.json',global_only=True)
+
+        original=save(self.old,spec,graph)
+        campaign=self.root/'target-scope'
+        a.prepare(self.old,self.problem,campaign,foundation_only=True)
+        directory=campaign/'global'
+        prompt=' '.join((directory/'prompt.txt').read_text().split())
+        self.assertIn('Do not cite review-selection.json or global-overview.json in locations.',prompt)
+        self.assertIn('cite the exact passage or edge',prompt)
+        _,raw=synthetic_stage(directory)
+        target=raw['target_review']
+        target['locations']=['problem.md:1-1','spec.json#/hypotheses','nl0.json#/propositions/0',
+                             'nl0.json#/propositions/2','spec.json#/definitions/0','spec.json#/definitions/1']
+        raw['definition_reviews']={d['id']:{**target,'locations':[f'spec.json#/definitions/{i}']}
+                                   for i,d in enumerate(spec['definitions'])}
+        receipt=directory/'stage/accepted.json'
+        a.write(receipt,raw)
+        index=reuse.ReviewIndex(spec['case_id'],[campaign])
+
+        rewired=deepcopy(graph)
+        rewired['inferences'][-1]['inputs'].append('H001')
+        data=save(self.new,spec,rewired)
+        hit=index.select(data,['target'])['target']
+        inherited=reuse.materialize(hit,self.new)
+        reuse.validate(self.new,inherited,data,'target')
+
+        for change in ('hypothesis','indirect definition'):
+            with self.subTest(change=change):
+                changed_spec,changed_graph=deepcopy(spec),deepcopy(rewired)
+                if change=='hypothesis':
+                    changed_spec['hypotheses'][0]['statement']='a=b and a is positive.'
+                    changed_graph['propositions'][0]['statement']=changed_spec['hypotheses'][0]['statement']
+                else:
+                    changed_spec['definitions'][1]['definition']='The number is at least two.'
+                data=save(self.new,changed_spec,changed_graph)
+                self.assertNotIn('target',index.select(data,['target']))
+
+        for citation in ('review-selection.json#/required_scopes','global-overview.json#/graph_hypotheses',
+                         'nl0.json#/inferences/0'):
+            with self.subTest(citation=citation):
+                raw['target_review']={**target,'locations':[*target['locations'],citation]}
+                a.write(receipt,raw)
+                self.assertNotIn('target',reuse.ReviewIndex(spec['case_id'],[campaign]).select(original,['target']))
+
     def test_guard_interpretation_invalidates_source_and_definition_but_keeps_unrelated_review(self):
         from basis_fixtures import add_external_applications, artifact, dependency
         from frozen_graph import shape

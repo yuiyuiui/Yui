@@ -195,15 +195,20 @@ def validate_review(value, directory, global_stage):
 
 
 GLOBAL = '''Perform independent global mathematical Audit A for the exact frozen
-NL0 candidate. Start with global-overview.json: exhaustive H, target, definitions
-and graph edges with canonical pointers/hashes, not prior judgments. Compare
+NL0 candidate. In target_review, compare the frozen original with P and the
+complete assumption list at spec.json#/hypotheses. Cite it even if empty.
+Structural validation matches the graph's H IDs and statements to that list.
+Read and cite the relevant H entries in nl0.json and the exact definitions
+and guards needed to interpret P and H. Check that P.definitions and P.objects
+contain only what is needed to state and interpret P. Locate any excess entries.
+For target_review, locations must cite the actual mathematical evidence.
+Do not cite review-selection.json or global-overview.json in locations. They
+are assignment and navigation aids. If a judgment depends on proof text or a
+graph edge, cite the exact passage or edge and explain its role in the judgment.
+Use global-overview.json to navigate other assigned checks as needed. Compare
 against the complete original problem. Parameters/definitions cannot hide H,
 new conclusions, missing existence guards or source assumptions. Check every
-retained D and selected E/M, exact quantifiers and target dependency closure.
-In target_review, check that P.definitions and P.objects contain only what is
-needed to state and interpret P. Check the original hypotheses under their
-actual definitions. Cite the frozen source and the relevant P, H and D records.
-Locate any excess entries and identify how they are used in the proof.
+assigned D and E/M, exact quantifiers and target dependency closure.
 An unused original H remains present. A source/graph judgment does not certify
 unreviewed R bodies; each local packet has its own independent assessment.
 When reviewing a fine graph, check each changed cut at its actual receiving
