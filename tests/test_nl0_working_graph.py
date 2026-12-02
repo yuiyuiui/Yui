@@ -243,6 +243,38 @@ class WorkingGraphTests(unittest.TestCase):
                 self.assertIn('Preserve an existing valid statement',revised)
                 self.assertIn('specialized bounds and absorption conditions',revised)
 
+    def test_global_and_local_authors_route_an_unreadable_formula_to_the_existing_attachment_request(self):
+        from clean_stage import ArtifactStage
+        from unittest.mock import patch
+
+        spec,graph=(nl0.load(self.source/name) for name in ('spec.json','nl0.json'))
+        report={'status':'MISSING_SOURCE_STATEMENT','location':'E001, printed p. 80, display in Proposition 6.4',
+                'explanation':'The display is missing and the comparison in R002 needs its denominator.',
+                'basis':'The bound text has a blank at the display.',
+                'partial_progress':'The source edition and the needed comparison are located.'}
+        with tempfile.TemporaryDirectory() as raw:
+            root=Path(raw).resolve()
+            write(root/'.yui-run.json',{})
+            write(root/'job.json',{'workflow_protocol':'yui-workflow-1'})
+            for phase in (fg.DIRECT,fg.LOCAL):
+                with self.subTest(phase=phase):
+                    inputs=root/phase/'inputs';inputs.mkdir(parents=True)
+                    (inputs/'problem.md').write_text(spec['full_target']+'\n')
+                    if phase==fg.LOCAL:write(inputs/fg.ASSIGNED,{'spec':spec,'graph':fg.shape(graph)})
+                    manifest(inputs)
+                    stage=ArtifactStage(inputs.parent/'stage','Author the NL0 draft.',phase=phase,
+                        kind='nl0',case_id=spec['case_id'],inputs=inputs/'inputs.json',library=False)
+                    try:
+                        self.assertIn('unreadable displayed formula blocks a required derivation',stage.prompt())
+                        self.assertIn('MISSING_SOURCE_STATEMENT before returning the graph',stage.prompt())
+                        with patch('material_exchange.request',return_value={'stage_complete':False}) as request:
+                            self.assertFalse(stage.dispatch('report_obstacle',report)['stage_complete'])
+                            description=report['location']+' — '+report['explanation']
+                            request.assert_called_once_with(stage,description)
+                        self.assertIsNone(stage.accepted)
+                    finally:
+                        stage.release_resources('USER_CANCELLED')
+
     def test_first_drafts_rank_unsaved_shared_results(self):
         graph={'inferences':[
             {'id':'R001','output':'N001','inputs':[]},

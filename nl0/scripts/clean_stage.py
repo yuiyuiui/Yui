@@ -269,6 +269,11 @@ class ArtifactStage(pilot.Stage):
             self.tools.append(pilot.carrier.tool('read_supplied_material','Read a bound operator attachment by incident and line range.',
                 {'incident':artifact_protocol.STRING,'start':{'type':'integer'},'end':{'type':'integer'},'column':{'type':'integer'}},
                 ['incident','start','end']))
+            if kind=='nl0':
+                self.input_prompt+=(' If a missing original page or unreadable displayed formula blocks a required derivation, '
+                    'request the material with report_obstacle and MISSING_SOURCE_STATEMENT before returning the graph '
+                    'for that same issue. Give the citation, exact page or display, and the affected inference. '
+                    'Keep independent work and any valid conditional derivation supported by a complete secondary statement.')
         if library and self.imported_lean_publication and owner.is_file():
             self.tools.append(pilot.carrier.tool('wait_for_lean_dependency',
                 'Request the operator action named by an outstanding import or access receipt. Public compiler and dependency failures stay with the author.',
