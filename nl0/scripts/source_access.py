@@ -66,7 +66,9 @@ def public_url(url, *, use_proxy=True, all_addresses=False):
     except ValueError:literal=None
     proxy=use_proxy and urllib.request.getproxies().get('https') and not urllib.request.proxy_bypass(parts.hostname)
     try:allowed=bool(source_addresses(parts.hostname,443,all_addresses=all_addresses))
-    except socket.gaierror:allowed=bool(proxy)
+    except socket.gaierror as error:
+        if not proxy:raise ValueError(f'Source DNS lookup failed: {error}') from error
+        allowed=True
     if (literal is not None and not public_address(literal)) or not allowed:
         raise ValueError('Private/local source addresses are not allowed')
     return url
@@ -76,7 +78,9 @@ if __name__=='__main__':
     import sys
     if len(sys.argv)!=3 or sys.argv[1]!='--check-url':raise SystemExit(2)
     try:public_url(sys.argv[2],use_proxy=False,all_addresses=True)
-    except (OSError,ValueError):raise SystemExit(1)
+    except (OSError,ValueError) as error:
+        print(f'{type(error).__name__}: {error}',file=sys.stderr)
+        raise SystemExit(1)
     raise SystemExit(0)
 
 
@@ -173,8 +177,11 @@ def _fetch(directory,url,*,browser):
         # A successfully extracted PDF may discuss the same phrases verbatim.
         blocked=not pdf and (any(marker in lower for marker in ['verify you are human','complete the captcha',
             'checking your browser','access denied','unusual traffic','异常流量','你是机器人吗']) or
+            b'Request unsuccessful. Incapsula incident ID:' in raw or
             urllib.parse.urlsplit(record.get('final_url',url)).path.startswith('/sorry/'))
-        needs_browser=not pdf and (b'/httpservice/retry/enablejs' in raw or b'<altcha-widget' in raw)
+        needs_browser=not pdf and (b'/httpservice/retry/enablejs' in raw or b'<altcha-widget' in raw or
+            ('javascript is disabled in your browser' in lower and
+             re.search(rb'<title>\s*client challenge\s*</title>',raw,re.I)))
         status='HUMAN_ACCESS_REQUIRED' if blocked else 'BROWSER_REQUIRED' if needs_browser else 'READABLE' if text.strip() else 'NO_EXTRACTABLE_TEXT'
         if record.get('status') not in UNAVAILABLE_STATUSES-{'UNAVAILABLE'}:record['status']=status
         record['links']=source_links(record.get('final_url',url),captured.get('links',[])+parser.links)

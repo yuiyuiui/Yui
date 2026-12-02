@@ -11,12 +11,14 @@ const request=JSON.parse(input);
 const {chromium}=await import(pathToFileURL(request.module).href);
 const prefix=path.join(request.directory,request.stem);
 const hosts=new Map();
-async function publicRequest(url){
+async function sourceRejection(url){
   const u=new URL(url);
-  if(u.protocol!=='https:'||u.username||u.password)return false;
+  if(u.protocol!=='https:'||u.username||u.password)return 'Only public HTTPS browser requests are allowed';
   const origin=u.origin;
   if(!hosts.has(origin))hosts.set(origin,new Promise(resolve=>{
-    execFile(request.python,['-B',request.source_access,'--check-url',origin],{timeout:5000},error=>resolve(!error));
+    execFile(request.python,['-B',request.source_access,'--check-url',origin],{timeout:5000},(error,_stdout,stderr)=>{
+      resolve(error?(stderr.trim()||`Public HTTPS check failed (${error.signal||error.code})`):null);
+    });
   }));
   return await hosts.get(origin);
 }
@@ -25,21 +27,28 @@ for(const name of ['SIGTERM','SIGINT'])process.once(name,async()=>{
   try{if(browser)await browser.close();}finally{process.exit(name==='SIGTERM'?143:130);}
 });
 try{
-  if(!await publicRequest(request.url))throw Error('Only public HTTPS browser requests are allowed');
+  const initialRejection=await sourceRejection(request.url);
+  if(initialRejection)throw Error(initialRejection);
   browser=await chromium.launch({executablePath:request.executable,headless:true,
     args:['--no-first-run','--no-default-browser-check']});
   const context=await browser.newContext({acceptDownloads:true,serviceWorkers:'block'});
+  let page,navigationRejection=null;
   await context.route('**/*',async route=>{
-    if(await publicRequest(route.request().url()))await route.continue();else await route.abort();
+    const source=route.request();
+    const rejection=await sourceRejection(source.url());
+    if(!rejection){await route.continue();return;}
+    try{
+      if(page&&source.isNavigationRequest()&&source.frame()===page.mainFrame())navigationRejection=rejection;
+    }finally{await route.abort();}
   });
-  const page=await context.newPage();
+  page=await context.newPage();
   let download=null,normalVerification=false,response=null,navigationError=null;
   page.on('response',value=>{
     if(value.request().isNavigationRequest()&&value.frame()===page.mainFrame())response=value;
   });
   page.on('download',value=>{download=value;});
   try{response=await page.goto(request.url,{waitUntil:'domcontentloaded',timeout:30000});}
-  catch(error){navigationError=String(error);}
+  catch(error){navigationError=navigationRejection||String(error);}
   await page.waitForTimeout(1500);
   // Sci-Hub's own ALTCHA button runs the site's normal proof-of-work widget.
   // Other challenges remain explicit; no tokens, stealth or solver service.

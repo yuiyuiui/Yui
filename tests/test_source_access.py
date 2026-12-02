@@ -4,6 +4,8 @@ import harness_support
 import importlib.util
 import json
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
 import urllib.error
@@ -68,6 +70,59 @@ class SourceAccessTests(unittest.TestCase):
                 response.read.side_effect=io.BytesIO(body).read
                 result=access.read(tmp,'https://example.org')
                 self.assertEqual(result['status'],status);self.assertNotIn('content',result)
+
+    def test_jstor_and_euclid_challenge_html_is_failed_access(self):
+        from controller_common import bind
+
+        # Minimal fragments from the two HTTP 200 challenge pages retained by GRH.
+        pages=[('https://www.jstor.org/stable/pdf/1992997.pdf',
+                b'<title>Client Challenge</title><span>JavaScript is disabled in your browser.</span>',
+                'BROWSER_REQUIRED'),
+               ('https://projecteuclid.org/journalArticle/Download',
+                b'<iframe marginwidth="0px">Request unsuccessful. Incapsula incident ID: 123-456</iframe>',
+                'HUMAN_ACCESS_REQUIRED')]
+        for url,raw,status in pages:
+            def capture(directory, url, stem):
+                document=Path(directory)/(stem+'.browser-document')
+                document.write_bytes(raw)
+                return {'raw':raw,'document':bind(document),'http_status':200,
+                        'status':'READABLE','final_url':url}
+
+            for browser in (False,True):
+                with self.subTest(url=url,browser=browser),tempfile.TemporaryDirectory() as tmp, \
+                     patch.object(access,'public_url'),patch.object(access.urllib.request,'build_opener') as builder, \
+                     patch('source_browser.capture',side_effect=capture):
+                    response=builder.return_value.open.return_value.__enter__.return_value
+                    response.geturl.return_value=url;response.status=200
+                    response.read.side_effect=io.BytesIO(raw).read
+                    result=access.read(tmp,url,browser=browser)
+                    self.assertEqual(result['status'],status)
+                    self.assertTrue(access.failed_access(result))
+                    self.assertNotIn('content',result)
+                    self.assertEqual(Path(result['document']['path']).read_bytes(),raw)
+
+    def test_public_url_distinguishes_dns_failure_and_preserves_proxy_fallback(self):
+        with patch.object(access.socket,'getaddrinfo',side_effect=access.socket.gaierror('test lookup failed')), \
+             patch.object(access.urllib.request,'getproxies',return_value={'https':'http://local-proxy'}), \
+             patch.object(access.urllib.request,'proxy_bypass',return_value=False):
+            url='https://example.org'
+            self.assertEqual(access.public_url(url),url)
+            with self.assertRaisesRegex(ValueError,'DNS lookup failed: test lookup failed'):
+                access.public_url(url,use_proxy=False,all_addresses=True)
+
+    @unittest.skipUnless(shutil.which('node'),'Node is required for the browser driver control')
+    def test_browser_preflight_preserves_the_rejection_and_never_launches(self):
+        driver=Path(access.__file__).with_name('source_browser.mjs')
+        with tempfile.TemporaryDirectory() as tmp:
+            stub=Path(tmp)/'playwright.mjs'
+            stub.write_text('export const chromium={launch(){throw Error("unexpected browser launch")}};\n')
+            request={'url':'https://127.0.0.1','directory':tmp,'stem':'probe','module':str(stub),
+                     'python':sys.executable,'source_access':access.__file__}
+            result=subprocess.run([shutil.which('node'),str(driver)],input=json.dumps(request),
+                                  capture_output=True,text=True,timeout=10,check=False)
+            self.assertNotEqual(result.returncode,0)
+            self.assertIn('Private/local source addresses are not allowed',result.stderr)
+            self.assertNotIn('unexpected browser launch',result.stderr)
 
     @unittest.skipUnless(shutil.which('pdftotext') or importlib.util.find_spec('pypdf'),
                          'PDF integration requires pdftotext or pypdf')
