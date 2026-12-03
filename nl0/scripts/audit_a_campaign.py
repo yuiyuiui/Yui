@@ -195,16 +195,24 @@ def validate_review(value, directory, global_stage):
 
 
 GLOBAL = '''Perform independent global mathematical Audit A for the exact frozen
-NL0 candidate. In target_review, compare the frozen original with P and the
-complete assumption list at spec.json#/hypotheses. Cite it even if empty.
+NL0 candidate. Decide only the fidelity of P and the original hypotheses in
+target_review. First compare the frozen original with the exact declaration of P
+and the complete assumption list at spec.json#/hypotheses. Cite it even if empty.
 Structural validation matches the graph's H IDs and statements to that list.
 Read and cite the relevant H entries in nl0.json and the exact definitions
 and guards needed to interpret P and H. Check that P.definitions and P.objects
 contain only what is needed to state and interpret P. Locate any excess entries.
-For target_review, locations must cite the actual mathematical evidence.
+In target_review cite only specific definitions needed to interpret P or H, such
+as spec.json#/definitions/0. When none are needed cite the relevant P and H
+declarations. Do not cite the entire spec.json#/definitions table.
+Review the graph's connections and the route to P in structure_review. Each
+independent R review checks its own implication and derivation, including the
+last R that proves P. Keep those judgments out of target_review. In its locations,
+cite the specific P and H records and the evidence for their meaning. The whole
+proposition table and proof edges do not establish target or hypothesis fidelity.
 Do not cite review-selection.json or global-overview.json in locations. They
-are assignment and navigation aids. If a judgment depends on proof text or a
-graph edge, cite the exact passage or edge and explain its role in the judgment.
+are assignment and navigation aids. If a proof passage or edge genuinely fixes
+the meaning of P or H, cite the exact passage or edge and explain that dependence.
 Use global-overview.json to navigate other assigned checks as needed. Compare
 against the complete original problem. Parameters/definitions cannot hide H,
 new conclusions, missing existence guards or source assumptions. Check every

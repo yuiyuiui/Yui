@@ -380,6 +380,9 @@ class AuditReuseTests(AuditReuseFixture, unittest.TestCase):
         prompt=' '.join((directory/'prompt.txt').read_text().split())
         self.assertIn('Do not cite review-selection.json or global-overview.json in locations.',prompt)
         self.assertIn('cite the exact passage or edge',prompt)
+        self.assertIn('Do not cite the entire spec.json#/definitions table.',prompt)
+        self.assertIn("Review the graph's connections and the route to P in structure_review.",prompt)
+        self.assertIn('last R that proves P. Keep those judgments out of target_review.',prompt)
         _,raw=synthetic_stage(directory)
         target=raw['target_review']
         target['locations']=['problem.md:1-1','spec.json#/hypotheses','nl0.json#/propositions/0',
@@ -397,18 +400,22 @@ class AuditReuseTests(AuditReuseFixture, unittest.TestCase):
         inherited=reuse.materialize(hit,self.new)
         reuse.validate(self.new,inherited,data,'target')
 
-        for change in ('hypothesis','indirect definition'):
+        for change in ('hypothesis','target','indirect definition'):
             with self.subTest(change=change):
                 changed_spec,changed_graph=deepcopy(spec),deepcopy(rewired)
                 if change=='hypothesis':
                     changed_spec['hypotheses'][0]['statement']='a=b and a is positive.'
                     changed_graph['propositions'][0]['statement']=changed_spec['hypotheses'][0]['statement']
+                elif change=='target':
+                    changed_spec['conclusion']='a+0=b+0.'
+                    changed_spec['full_target']='For natural numbers a and b, if a=b, then a+0=b+0.'
+                    next(row for row in changed_graph['propositions'] if row['id']=='P')['statement']=changed_spec['conclusion']
                 else:
                     changed_spec['definitions'][1]['definition']='The number is at least two.'
                 data=save(self.new,changed_spec,changed_graph)
                 self.assertNotIn('target',index.select(data,['target']))
 
-        for citation in ('review-selection.json#/required_scopes','global-overview.json#/graph_hypotheses',
+        for citation in ('review-selection.json#/required_scopes','global-overview.json#/graph_hypotheses','spec.json#/definitions',
                          'nl0.json#/inferences/0'):
             with self.subTest(citation=citation):
                 raw['target_review']={**target,'locations':[*target['locations'],citation]}
