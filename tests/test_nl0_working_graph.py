@@ -760,6 +760,93 @@ class WorkingGraphTests(unittest.TestCase):
             final=nl0.load(author.directory/'nl0.json')['inferences']
             self.assertEqual(final[0]['argument'],bodies[0]['argument'])
 
+    def test_assignment_keeps_only_drafts_with_already_visible_definition_registrations(self):
+        from audit_a_fixtures import synthetic_stage
+        from audit_rejections import RejectedReviews
+        from nl0_review_loop import copy_source
+        import audit_reuse
+
+        spec,complete=(nl0.load(self.source/name) for name in ('spec.json','nl0.json'))
+        spec['definitions']=[{'id':did,'symbol':symbol,'definition':text,'type':'natural number',
+            'depends_on':[],'requires':[],'binders':[],'objects':objects}
+            for did,symbol,text,objects in [('D002','u','u is v+a.',['a']),('D003','v','v is zero.',[]),
+                                           ('D004','w','w is zero.',[])]]
+        complete['propositions'][1]['definitions']=['D002','D003']
+        last=complete['inferences'][-1]
+        last['inputs'].append('H001')
+        last['argument'][-1]['uses'].append('H001')
+        last['argument'][-1]['text']+=' The given equality H001 also holds.'
+        shape=fg.shape(complete)
+        docs={'problem.txt':(self.source/'problem.txt').read_text()}
+        with tempfile.TemporaryDirectory() as raw:
+            root=Path(raw).resolve();job={'root':str(root)}
+
+            def working(number, specification, graph, previous=None):
+                stage=fg.AuthorContract(root/'global-graphs'/number/'stage/case',docs,spec['case_id'],fg.DIRECT)
+                stage({'spec':deepcopy(specification),**deepcopy(graph),
+                       'proof_outline':support.elementary_outline(graph['inferences'])})
+                return fg.checked_receipt(stage.directory,fg.DIRECT,previous=previous)
+
+            previous=fg.select(job,working('0001',spec,shape))
+            before=fg.read_working(previous)
+            original=Path(nl0.load(previous['path'])['graph']['path']).parent
+            baseline=root/'baseline';copy_source(original,baseline)
+            graph=deepcopy(before['graph'])
+            bodies=[{key:r[key] for key in ('id',*fg.BODY_FIELDS)} for r in complete['inferences']]
+            for row,body in zip(graph['inferences'],bodies):row.update(body)
+            write(baseline/'nl0.json',graph)
+            baseline_data=nl0.validate(baseline/'nl0.json',baseline/'spec.json')
+            issue={'location':'/graph/inferences/1','criterion':'structure','note':'Locate the unresolved final join.'}
+            evidence=root/'finding.json';write(evidence,{'local_proofs':bodies})
+            history={'global':previous,'obligations':{'issues':[issue]},'evidence':[bind(evidence)],
+                     'baseline':{name:bind(baseline/(name+'.json')) for name in ('spec','nl0')}}
+
+            for number,(field,value) in enumerate((('registration',None),('definition','u is v+a+1.'),
+                    ('type','integer'),('binders',[{'symbol':'k','type':'natural number'}]),('requires',['H001']),
+                    ('depends_on',['D003','D004']),('objects',['v'])),2):
+                with self.subTest(field=field):
+                    changed=deepcopy(before['spec'])
+                    changed['definitions'][0].update(depends_on=['D003'],objects=['a','v'])
+                    if value is not None:changed['definitions'][0][field]=value
+                    checked=working(str(number).zfill(4),changed,shape,previous)
+                    current=fg.read_receipt(checked)
+                    feedback=graph_repair.revision_feedback(history,checked,current)
+                    if field=='registration':
+                        self.assertEqual(feedback['local_proofs'],bodies[:1])
+                        self.assertFalse(graph_repair.same_scope(graph_repair.context(before)['R001'],
+                                                                 graph_repair.context(current)['R001']))
+                        revised,assigned=checked,current
+                    else:self.assertEqual(feedback['local_proofs'],[])
+
+            author=fg.AuthorContract(root/'next', {**docs,fg.ASSIGNED:json.dumps(assigned),
+                graph_repair.FEEDBACK:json.dumps(graph_repair.revision_feedback(history,revised,assigned))},spec['case_id'],fg.LOCAL)
+            author({'local_proofs':[bodies[1]]})
+            new_data=nl0.validate(author.directory/'nl0.json',author.directory/'spec.json')
+            self.assertEqual(new_data[4]['R001']['argument'],bodies[0]['argument'])
+            self.assertNotEqual(audit_reuse.context(baseline_data,'packet:R001'),
+                                audit_reuse.context(new_data,'packet:R001'))
+
+            campaign=root/'old-audit';packet=campaign/'R001';packet.mkdir(parents=True)
+            write(packet/'packet.json',nl0.packet(baseline_data,'R001'))
+            _,rejection=synthetic_stage(packet,local_verdict='FAIL')
+            write(campaign/'campaign.json',{'case':str(baseline),**{
+                key:bind(baseline/name) for key,name in [('graph','nl0.json'),('spec','spec.json')]},
+                'jobs':[{'id':'R001','library':False}]})
+            RejectedReviews(()).record(campaign,baseline,'R001',data=baseline_data)
+            history['campaigns']=[bind(campaign/'campaign.json')]
+            for returned_drafts in (False,True):
+                with self.subTest(returned_drafts=returned_drafts):
+                    if returned_drafts:
+                        history['baseline']={}
+                        history['obligations']['blockers']=[{'inference':'R002'}]
+                    feedback=graph_repair.revision_feedback(history,revised,assigned)
+                    self.assertEqual(feedback['local_proofs'],[])
+                    self.assertEqual([row['review'] for row in feedback['unresolved_reviews']],[rejection])
+            updated=deepcopy(bodies)
+            updated[0]['argument'][0]['text']+=' The symmetry argument is now explicit.'
+            write(evidence,{'local_proofs':updated});history['evidence']=[bind(evidence)]
+            self.assertEqual(graph_repair.revision_feedback(history,revised,assigned)['local_proofs'],updated[:1])
+
     def test_audit_return_uses_the_same_incremental_author_submission(self):
         self.audit_return()
 

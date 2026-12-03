@@ -103,6 +103,31 @@ def same_scope(before, after):
     return actual(before)==actual(after)
 
 
+def _added_definition_registrations(before, after, spec):
+    """Allow an old draft to keep using exactly the declarations it already saw."""
+    from nl0 import closure
+
+    old_inputs, old_output, old_defs = before
+    new_inputs, new_output, new_defs = after
+    if ([closure.inference_port(row) for row in old_inputs] != [closure.inference_port(row) for row in new_inputs]
+            or closure.inference_port(old_output) != closure.inference_port(new_output)
+            or [d['id'] for d in old_defs] != [d['id'] for d in new_defs]):
+        return False
+    visible = {row['symbol'] for row in [*spec['parameters'], *spec['logic']['primitives'], *old_defs]}
+    additions = {'depends_on': {row['id'] for row in old_defs}, 'objects': visible}
+    for old, new in zip(old_defs, new_defs):
+        if {k:v for k,v in old.items() if k not in additions} != {k:v for k,v in new.items() if k not in additions}:
+            return False
+        for field, allowed in additions.items():
+            if new[field] == old[field]:
+                continue
+            registered = set(old[field])
+            added = set(new[field]) - registered
+            if not added or not added <= allowed or [x for x in new[field] if x in registered] != old[field]:
+                return False
+    return True
+
+
 def proof_rows(frozen, rows):
     from frozen_graph import LOCAL_PROOFS, indexed
     if not rows:
@@ -173,7 +198,7 @@ def check_revision(previous, after, blockers):
 def revision_feedback(history, selected, current, *, rejections=None):
     """Prepare the next local assignment from the actual previous repair handoff."""
     from controller_common import verify_bindings
-    from frozen_graph import BODY_FIELDS, check_assignment
+    from frozen_graph import BODY_FIELDS, ORIGINAL_FIELDS, check_assignment, indexed
     import nl0
     previous = history['global']
     if previous != nl0.load(selected['path'])['previous']:
@@ -185,34 +210,47 @@ def revision_feedback(history, selected, current, *, rejections=None):
     verify_bindings([record['spec'],record['graph']])
     before = {key:nl0.load(record[key]['path']) for key in ('spec','graph')}
     old, new = context(before), context(current)
-    compatible = {key for key in old.keys() & new.keys() if same_scope(old[key],new[key])}
-    if any(before['spec'][key] != current['spec'][key] for key in ('parameters','logic','pins','hypotheses')):
-        compatible = set()
+    common = old.keys() & new.keys()
+    same_context = all(before['spec'][key] == current['spec'][key] for key in ('parameters','logic','pins','hypotheses'))
+    compatible = {key for key in common if same_scope(old[key],new[key])} if same_context else set()
     report = history['obligations']
+    disputed = disputed_inferences(before['graph'], report['issues'])
     drafts = {}
     unresolved = []
     if baseline:
         detailed = {key:nl0.load(baseline[file]['path']) for key,file in (('spec','spec'),('graph','nl0'))}
         check_assignment(before,detailed['spec'],detailed['graph'])
-        compatible -= disputed_inferences(detailed['graph'], report['issues'])
+        compatible -= disputed
         drafts = {row['id']:{key:row[key] for key in ('id', *BODY_FIELDS)}
                   for row in detailed['graph']['inferences']}
-        if campaigns:
-            if rejections is None:
-                from audit_rejections import RejectedReviews
-                rejections=RejectedReviews(Path(row['path']).parent for row in campaigns)
-            matching=sorted(compatible & drafts.keys() & rejections.history.keys())
-            if matching:
-                source=Path(baseline['nl0']['path']).parent
-                data=nl0.validate(source/'nl0.json',source/'spec.json')
-                for rid in matching:
-                    rejected=rejections.match(source,rid,data=data)
-                    if rejected:
-                        evidence=rejected['review']
-                        unresolved.append({'inference':rid,'review':nl0.load(evidence['path']),'evidence':evidence})
     if 'blockers' in report:
         accepted = nl0.load(history['evidence'][0]['path'])
         drafts.update(proof_rows(before,accepted['local_proofs']))
+    if same_context and all(before['spec'][key] == current['spec'][key] for key in ORIGINAL_FIELDS):
+        old_steps, new_steps = (indexed(value['graph']['inferences']) for value in (before,current))
+        reported = {row['inference'] for row in report.get('blockers',[])}
+        candidates = (common & drafts.keys()) - compatible - disputed - reported
+        compatible.update(rid for rid in candidates
+            if old_steps[rid]['definitions'] == new_steps[rid]['definitions']
+            and _added_definition_registrations(old[rid],new[rid],before['spec']))
+    if campaigns:
+        if rejections is None:
+            from audit_rejections import RejectedReviews
+            rejections=RejectedReviews(Path(row['path']).parent for row in campaigns)
+        matching=sorted(compatible & drafts.keys() & rejections.history.keys())
+        if matching:
+            graph_path=Path(baseline['nl0']['path'] if baseline else record['graph']['path'])
+            spec_path=Path((baseline or record)['spec']['path'])
+            data=nl0.validate(graph_path,spec_path,global_only=not baseline)
+            if 'blockers' in report:
+                # Use the returned body, which may differ from a previously reviewed body.
+                steps={**data[4],**{rid:{**data[4][rid],**drafts[rid]} for rid in matching}}
+                data=(*data[:4],steps,*data[5:])
+            for rid in matching:
+                rejected=rejections.match(graph_path.parent,rid,data=data)
+                if rejected:
+                    evidence=rejected['review']
+                    unresolved.append({'inference':rid,'review':nl0.load(evidence['path']),'evidence':evidence})
     pending={row['inference'] for row in unresolved}
     return {'previous_graph':previous,'current_graph':selected,'issues':report['issues'],
             'blockers':report.get('blockers',[]), 'changed_inferences':sorted(new.keys()-compatible),
