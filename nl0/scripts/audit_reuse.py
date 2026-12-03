@@ -194,12 +194,15 @@ def reviewed_scope(data, scope, row, selection):
     return 'standalone'
 
 
-def all_pass(row):
+def all_pass(row, *, allowed=('PASS',)):
     if isinstance(row,dict):
-        if 'verdict' in row and row['verdict']!='PASS':return False
-        return all(all_pass(v) for v in row.values())
-    if isinstance(row,list):return all(all_pass(v) for v in row)
+        if 'verdict' in row and row['verdict'] not in allowed:return False
+        return all(all_pass(v,allowed=allowed) for v in row.values())
+    if isinstance(row,list):return all(all_pass(v,allowed=allowed) for v in row)
     return True
+
+
+CACHE_ERRORS=(OSError,ValueError,KeyError,TypeError,IndexError,AttributeError)
 
 
 class ReviewIndex:
@@ -209,20 +212,45 @@ class ReviewIndex:
         self.case_id = case_id
         self.rules = rules()
         self.campaigns = set()
+        self.current_campaigns = set()
         self.sources = {}
         self.items = defaultdict(list)
+        self.objections = defaultdict(list)
+        self.unavailable = set()
+        self.cold = False
+        self.diagnostics = {}
         self.extend(campaigns)
 
-    def extend(self, campaigns):
+    def extend(self, campaigns, *, optional=True):
         for directory in campaigns:
             campaign = Path(directory).resolve()
-            if campaign not in self.campaigns:
-                self.add(campaign)
-                self.campaigns.add(campaign)
+            if campaign in self.campaigns:
+                if not optional and campaign in self.diagnostics:
+                    raise ValueError('Damaged bound review history: '+str(self.diagnostics[campaign]))
+                continue
+            try:
+                self.add(campaign,optional=optional)
+            except CACHE_ERRORS as error:
+                if not optional:raise
+                self.disable(campaign,None,error)
+            self.campaigns.add(campaign)
 
-    def add(self, campaign):
+    def extend_current(self, campaigns):
+        """Index completed, explicitly reviewed assignments in this controller."""
+        paths=[Path(directory).resolve() for directory in campaigns]
+        self.extend(paths,optional=False)
+        self.current_campaigns.update(str(path) for path in paths)
+
+    def disable(self,campaign,scopes,error):
+        if scopes is None:self.cold=True
+        else:self.unavailable.update(scopes)
+        self.diagnostics.setdefault(campaign,[]).append({
+            'campaign':str(campaign),'scopes':sorted(scopes) if scopes is not None else None,
+            'error':type(error).__name__+': '+str(error)})
+
+    def add(self, campaign, *, optional):
         import nl0
-        campaign=Path(campaign).resolve();plan=load(campaign/'campaign.json')
+        plan=load(campaign/'campaign.json')
         graph, spec = plan['graph'], plan['spec']
         key = (graph['path'], graph['sha256'], spec['path'], spec['sha256'], plan.get('foundation_only',False))
         if key not in self.sources:
@@ -234,83 +262,153 @@ class ReviewIndex:
         if old[2]['case_id'] != self.case_id:
             raise ValueError('Review reuse cannot cross case identities')
         for job in plan['jobs']:
-            directory=campaign/job['id'];stage=directory/'stage'
-            if not (stage/'accepted.json').is_file():continue
-            result=load(stage/'result.json')
-            if result.get('status')!='ACCEPTED' or not record_qualification(result)['submitted_record_qualified']:continue
-            manifest=load(stage/'execution-manifest.json')
-            if {k:manifest.get('rule_documents',{}).get(k) for k in SEMANTIC_RULES}!=self.rules:continue
-            raw_file=stage/'accepted.json'
-            raw_bytes=raw_file.read_bytes();raw=json.loads(raw_bytes);items=[]
-            raw_sha256=hashlib.sha256(raw_bytes).hexdigest()
-            selection={}
-            if job['library']:
-                from source_qualification import source_only_finding
-                if any((f.get('verdict')=='FAIL' or str(f.get('severity','')).upper() in {'BLOCKING','FAIL','ERROR','FATAL'})
-                       and not source_only_finding(f,old,Path(plan['case'])) for f in raw.get('findings',[])):continue
-                for name in ['spec.json','nl0.json']:
-                    if manifest['task_documents'].get(name)!=sha(directory/name):raise ValueError('Previous review input identity changed')
-                if sha(directory/'nl0.json')!=old[0]['graph_sha256'] or sha(directory/'spec.json')!=old[0]['spec_sha256']:
-                    raise ValueError('Previous global review did not see the bound source')
-                selected=directory/'review-selection.json'
-                if selected.is_file() and manifest['task_documents'].get(selected.name)==sha(selected):
-                    selection=load(selected)
-                if 'target_review' in raw:items.append(('target','/target_review',raw['target_review']))
-                if 'structure_review' in raw:items.append(('structure','/structure_review',raw['structure_review']))
-                for group,kind in [('definition_reviews','definition'),('source_reviews','source')]:
-                    items.extend((kind+':'+key,'/'+group+'/'+key,row) for key,row in raw.get(group,{}).items())
-            else:
-                packet=load(directory/'packet.json')
-                if manifest['task_documents'].get('packet.json')!=sha(directory/'packet.json') or packet!=nl0.packet(old,job['id']):
-                    raise ValueError('Previous packet review saw a different input')
-                if raw.get('packet_sha256')!=packet['packet_sha256'] or raw.get('inference')!=job['id']:continue
-                if any(f.get('verdict')=='FAIL' or str(f.get('severity','')).upper() in {'BLOCKING','FAIL','ERROR','FATAL'} for f in raw.get('findings',[])):continue
-                if set(raw.get('checks',{}))!=nl0.CHECKS|nl0.closure.CLOSURE_CHECKS:continue
-                items=[('packet:'+job['id'],'',raw)]
-            for scope,selector,row in items:
-                passing = row.get('verdict') == 'PASS' and all_pass(row)
-                unverified_source = scope.startswith('source:') and row.get('verdict') == 'UNVERIFIED'
-                if plan.get('foundation_only') and not passing:
+            rid=job['id']
+            if rid not in (('global',) if job['library'] else old[4]):
+                raise ValueError('Invalid historical review assignment: '+str(rid))
+            directory=campaign/rid;stage=directory/'stage'
+            raw_file=stage/'accepted.json';result_file=stage/'result.json'
+            if not raw_file.exists() and not result_file.exists():continue
+            scopes=None
+            try:
+                manifest=load(stage/'execution-manifest.json')
+                saved_rules=manifest['rule_documents']
+                if {k:saved_rules[k] for k in SEMANTIC_RULES}!=self.rules:continue
+                selection,packet,scopes=self.assignment(old,directory,job,manifest['task_documents'])
+                result=load(result_file)
+                if not record_qualification(result,allow_blocked=not job['library'])['submitted_record_qualified']:
                     continue
-                if not row.get('notes') or not (passing or unverified_source):continue
-                policy='public_graph' if scope=='structure' else 'whole_graph'
-                if scope.partition(':')[0] in SCOPED_ITEMS and selection.get('context_policy')!=SCOPED_VERSION:
-                    # Old scoped judgments stay readable but cannot seed a new review.
-                    continue
-                review_scope=reviewed_scope(old,scope,row,selection)
-                if review_scope is None:continue
-                if review_scope!='legacy' and scope not in selection['required_scopes']:continue
-                try:old_context=context(old,scope,structure_policy=policy,semantic_rules=self.rules,
-                                        review_scope=review_scope)
-                except (KeyError,ValueError):continue
-                digest = hashed(old_context)
-                hit = {'scope':scope,'selector':selector,'row':deepcopy(row),
-                    'campaign':str(campaign),'directory':str(directory),'context_sha256':digest,
-                    'graph':plan['graph'],'spec':plan['spec'],'measurement':qualification(result),
-                    'structure_policy':policy,'raw_sha256':raw_sha256,'review_scope':review_scope}
-                self.items[scope, review_scope, digest].append((old_context, hit, Path(plan['case']), passing))
+                if load(stage/'exposure-audit.json')!=result['exposure']:
+                    raise ValueError('Previous review exposure record changed')
+                raw_bytes=raw_file.read_bytes();raw=json.loads(raw_bytes)
+                self.add_review(plan,old,directory,job,selection,packet,result,raw,
+                                hashlib.sha256(raw_bytes).hexdigest())
+            except CACHE_ERRORS as error:
+                if not optional:raise
+                self.disable(campaign,scopes,error)
 
-    def select(self, data, scopes=None):
+    @staticmethod
+    def assignment(old,directory,job,documents):
+        import nl0
+        if not job['library']:
+            path=directory/'packet.json';packet=load(path)
+            if documents.get(path.name)!=sha(path) or packet!=nl0.packet(old,job['id']):
+                raise ValueError('Previous packet review saw a different input')
+            return {},packet,{'packet:'+job['id']}
+        for name,key in [('nl0.json','graph_sha256'),('spec.json','spec_sha256')]:
+            if documents.get(name)!=old[0][key] or sha(directory/name)!=old[0][key]:
+                raise ValueError('Previous global review did not see the bound source')
+        selected=directory/'review-selection.json'
+        scopes={'target','structure',*('definition:'+key for key in old[5]),
+                *('source:'+key for key,p in old[3].items() if p['kind'] in {'external','mathlib'})}
+        if selected.name in documents or selected.exists():
+            if documents.get(selected.name)!=sha(selected):
+                raise ValueError('Previous review assignment changed')
+            selection=load(selected)
+            required=selection['required_scopes']
+            if not isinstance(required,list) or not set(required)<=scopes:
+                raise ValueError('Unknown scope in previous review assignment')
+            return selection,None,set(required)
+        return {},None,scopes
+
+    def add_review(self,plan,old,directory,job,selection,packet,result,raw,digest):
+        from audit_a_campaign import blocking_finding, validate_review, validate_finding
+        from source_qualification import source_only_finding
+
+        base=Path(plan['case'])
+        incomplete=result['status']=='BLOCKED'
+        if incomplete:
+            if raw['status']!='REVIEW_BLOCKED_INCOMPLETE' or not raw['findings']:
+                raise ValueError('Invalid earlier incomplete packet review')
+            for finding in raw['findings']:validate_finding(finding,directory,packet)
+        else:
+            validate_review(raw,directory,job['library'])
+        blocked=incomplete or any(blocking_finding(f) and (
+            not job['library'] or not source_only_finding(f,old,base)) for f in raw['findings'])
+        if job['library']:
+            items=[(scope,'/'+field,raw[field]) for scope,field in
+                   [('target','target_review'),('structure','structure_review')] if field in raw]
+            for group,kind in [('definition_reviews','definition'),('source_reviews','source')]:
+                items.extend((kind+':'+key,'/'+group+'/'+key,row) for key,row in raw[group].items())
+        else:
+            items=[('packet:'+job['id'],'',raw)]
+        for scope,selector,row in items:
+            scoped=scope.partition(':')[0] in SCOPED_ITEMS
+            current_selection=selection.get('context_policy')==SCOPED_VERSION
+            review_scope=reviewed_scope(old,scope,row,selection) if current_selection else 'legacy'
+            context_bound=review_scope is not None and (not scoped or current_selection)
+            has_objection=not all_pass(row)
+            passing=row.get('verdict')=='PASS' and not has_objection
+            policy='public_graph' if scope=='structure' else 'whole_graph'
+            record={'scope':scope,'selector':selector,'row':deepcopy(row),
+                'campaign':str(directory.parent),'directory':str(directory),
+                'graph':plan['graph'],'spec':plan['spec'],'measurement':qualification(result),
+                'raw_sha256':digest}
+            def key_for(mode):
+                original=context(old,scope,structure_policy=policy,semantic_rules=self.rules,review_scope=mode)
+                return (scope,mode,hashed(original)),original
+            if has_objection:
+                mode=review_scope if context_bound else 'contextual'
+                key,original=key_for(mode)
+                self.objections[key].append((original,record))
+            if blocked or not context_bound or (plan.get('foundation_only') and not passing):
+                continue
+            if not (passing or scope.startswith('source:') and row.get('verdict')=='UNVERIFIED'):
+                continue
+            key,original=key_for(review_scope)
+            hit={**record,'context_sha256':key[2],'structure_policy':policy,'review_scope':review_scope}
+            self.items[key].append((original,hit,base,passing))
+
+    def select(self, data, scopes=None, *, objections=None):
         if data[2]['case_id'] != self.case_id:
             raise ValueError('Review reuse cannot cross case identities')
         hits = {}
         if scopes is None:
             scopes = dict.fromkeys(scope for scope, _, _ in self.items)
         for scope in scopes:
-            policy = 'public_graph' if scope == 'structure' else 'whole_graph'
             choices=('standalone','contextual') if scope.partition(':')[0] in SCOPED_ITEMS else ('legacy',)
+            adverse=[];fresh=[]
+            warm=not self.cold and scope not in self.unavailable
             for review_scope in choices:
+                policy='public_graph' if scope=='structure' else 'whole_graph'
                 try:
-                    current = context(data, scope, structure_policy=policy, semantic_rules=self.rules,
-                                      review_scope=review_scope)
-                except (KeyError, ValueError):
+                    current=context(data,scope,structure_policy=policy,semantic_rules=self.rules,review_scope=review_scope)
+                except (KeyError,ValueError):
                     continue
-                for old, hit, base, passing in self.items.get((scope, review_scope, hashed(current)), ()):
-                    if old==current and (passing or conditional_source(data, scope, hit['row'], base)):
-                        hits[scope] = {**hit, 'conditional_source': not passing}
-                        break
-                if scope in hits:break
+                key=(scope,review_scope,hashed(current))
+                adverse.extend(hit for old,hit in self.objections.get(key,()) if old==current)
+                for old, hit, base, passing in self.items.get(key, ()):
+                    if old!=current:continue
+                    if passing and hit['campaign'] in self.current_campaigns:
+                        fresh.append({**hit,'conditional_source':False})
+                    if (warm and scope not in hits
+                            and (passing or conditional_source(data,scope,hit['row'],base))):
+                        hits[scope]={**hit,'conditional_source':not passing}
+                        if not self.current_campaigns:break
+            resolved=next((hit for hit in fresh if self.addressed_objections(hit,adverse)),None)
+            if resolved:
+                hits[scope]=resolved
+                continue
+            if not adverse:continue
+            hit=hits.get(scope)
+            if hit and hit['conditional_source']:
+                # The existing conditional warning already discloses uncertainty.
+                adverse=[row for row in adverse if not all_pass(row['row'],allowed=('PASS','UNVERIFIED'))]
+            if adverse:
+                hits.pop(scope,None)
+                if objections is not None:
+                    objections[scope]=sorted(adverse,key=lambda row:(row['raw_sha256'],row['selector']))
         return hits
+
+    @staticmethod
+    def addressed_objections(hit,adverse):
+        """The current independent review can supersede objections it was given."""
+        if not adverse:return True
+        directory=Path(hit['directory']);path=directory/'review-objections.json'
+        document=load(directory/'stage/execution-manifest.json')['task_documents'].get(path.name)
+        if document is None and not path.exists():return False
+        if document!=sha(path):raise ValueError('Current Audit A objection input changed')
+        addressed={(row['receipt_sha256'],row['selector']) for row in load(path).get(hit['scope'],[])}
+        return all((row['raw_sha256'],row['selector']) in addressed for row in adverse)
 
 
 def select(data, campaigns):

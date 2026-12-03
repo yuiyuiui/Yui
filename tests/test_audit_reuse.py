@@ -16,6 +16,148 @@ import audit_reuse as reuse
 
 class AuditReuseTests(AuditReuseFixture, unittest.TestCase):
 
+    def test_same_scope_objections_precede_mixed_batch_skip_in_either_history_order(self):
+        for verdict in ('FAIL','UNVERIFIED'):
+            with self.subTest(verdict=verdict):
+                adverse=self.root/('adverse-'+verdict)
+                a.prepare(self.old,self.problem,adverse)
+                _,raw=synthetic_stage(adverse/'global',global_verdict=verdict)
+                row=raw['target_review']
+                row['notes']='The actual historical objection.'
+                if verdict=='FAIL':
+                    loc='spec.json#/full_target'
+                    raw['findings']=[{'verdict':'FAIL','explanation':row['notes'],'locations':[loc],
+                                      'quotation':{'location':loc,'text':self.data[2]['full_target']}}]
+                a.write(adverse/'global/stage/accepted.json',raw)
+                for i,history in enumerate(((self.campaign,adverse),(adverse,self.campaign))):
+                    out=self.root/f'recheck-{verdict}-{i}'
+                    plan=a.prepare(self.new,self.problem,out,reuse_from=history)
+                    self.assertEqual(plan['jobs'][0]['required_scopes'],['target'])
+                    self.assertIn('structure',plan['inherited'])
+                    self.assertIn('packet:R001',plan['inherited'])
+                    evidence=out/'global/review-objections.json'
+                    self.assertIn(row, [item['judgment'] for item in a.nl0.load(evidence)['target']])
+                    inputs={p['id']:p['sha256'] for p in a.nl0.load(out/'global/inputs.json')['inputs']}
+                    self.assertEqual(inputs[evidence.name],reuse.sha(evidence))
+                if verdict=='FAIL':
+                    # A mixed batch cannot seed an otherwise independent positive item.
+                    self.assertNotIn('structure',reuse.select(self.data,[adverse]))
+
+                synthetic_stage(out/'global')
+                index=reuse.ReviewIndex(self.data[2]['case_id'],[self.campaign,adverse,out])
+                self.assertNotIn('target',index.select(self.data))
+                index.extend_current([out])
+                fresh=index.select(self.data)['target']
+                self.assertEqual(fresh['campaign'],str(out))
+                evidence.write_text('{}')
+                with self.assertRaisesRegex(ValueError,'Current Audit A objection input changed'):
+                    index.select(self.data)
+
+    def test_public_structure_objection_survives_an_unrelated_body_edit(self):
+        adverse=self.root/'public-edge-objection';a.prepare(self.old,self.problem,adverse)
+        _,raw=synthetic_stage(adverse/'global')
+        raw['structure_review'].update(verdict='FAIL',notes='An assigned input edge is insufficient.',
+                                       locations=['nl0.json#/inferences/1/inputs'])
+        a.write(adverse/'global/stage/accepted.json',raw)
+        graph=a.nl0.load(self.new/'nl0.json')
+        graph['inferences'][0]['argument'][0]['text']+=' The same symmetry calculation.'
+        a.write(self.new/'nl0.json',graph)
+        new=a.nl0.validate(self.new/'nl0.json',self.new/'spec.json')
+        self.assertEqual(a.public_scope_digest(self.data),a.public_scope_digest(new))
+        hits=reuse.select(new,[self.campaign,adverse])
+        self.assertNotIn('structure',hits)
+        self.assertIn('target',hits)
+
+    def test_contextual_source_objection_vetoes_standalone_only_on_exact_graph(self):
+        from basis_fixtures import add_external_applications, artifact, dependency
+        from frozen_graph import shape
+        from nl0_review_loop import copy_source
+
+        graph=a.nl0.load(self.new/'nl0.json')
+        source=self.new/'citation.txt';source.write_text('For every natural number a, a+0=a.\n')
+        add_external_applications(graph,artifact(dependency(category=2)),[{'path':source.name,'sha256':reuse.sha(source)}])
+        a.nl0.usage.bind(graph,{e['path'] for e in self.data[2]['inputs']})
+        a.write(self.new/'nl0.json',graph)
+        coarse=self.root/'coarse';copy_source(self.new,coarse)
+        a.write(coarse/'nl0.json',{**graph,**shape(graph)})
+        positive=self.root/'positive'
+        a.prepare(coarse,self.problem,positive,foundation_only=True)
+        _,raw=synthetic_stage(positive/'global')
+        row={'verdict':'PASS','notes':'Independent statement review.','locations':['nl0.json#/propositions/0/statement']}
+        raw['source_reviews']['E001']={**row,'citation_checks':{k:row for k in a.nl0.EXTERNAL_CHECKS}}
+        a.write(positive/'global/stage/accepted.json',raw)
+
+        original=self.root/'original';copy_source(self.new,original)
+        adverse=self.root/'adverse';a.prepare(original,self.problem,adverse)
+        _,raw=synthetic_stage(adverse/'global')
+        row={**row,'verdict':'FAIL','notes':'The statement needs a bridge.','locations':['nl0.json#/inferences/1/argument']}
+        raw['source_reviews']['E001']={**row,'citation_checks':{k:row for k in a.nl0.EXTERNAL_CHECKS}}
+        a.write(adverse/'global/stage/accepted.json',raw)
+        complete=self.root/'complete';a.prepare(original,self.problem,complete)
+        _,accepted=synthetic_stage(complete/'global')
+        passing={**row,'verdict':'PASS'}
+        accepted['source_reviews']['E001']={**passing,'citation_checks':{k:passing for k in a.nl0.EXTERNAL_CHECKS}}
+        a.write(complete/'global/stage/accepted.json',accepted)
+        _,local=synthetic_stage(adverse/'R002',local_verdict='FAIL')
+        packet=a.nl0.load(adverse/'R002/packet.json')
+        check=next(iter(local['checks'].values()))
+        local['external_applications']={app['id']:{**check,'input':'E001','bindings_review':check,
+            'hypothesis_reviews':[],'conclusion_review':check,'bridges':[]} for app in packet['inference']['applications']}
+        a.write(adverse/'R002/stage/accepted.json',local)
+        current=a.nl0.validate(self.new/'nl0.json',self.new/'spec.json')
+        self.assertIn('source:E001',reuse.select(current,[positive]))
+        self.assertIn('source:E001',reuse.select(current,[complete]))
+        for verdict in ('FAIL','UNVERIFIED'):
+            with self.subTest(verdict=verdict):
+                adverse_row={**row,'verdict':verdict}
+                a.write(adverse/'global/stage/accepted.json',{**raw,'source_reviews':{'E001':{
+                    **adverse_row,'citation_checks':{k:adverse_row for k in a.nl0.EXTERNAL_CHECKS}}}})
+                for prior in (positive,complete):
+                    for history in ((prior,adverse),(adverse,prior)):
+                        self.assertNotIn('source:E001',reuse.select(current,history))
+
+        # A finding on a consumer alone cannot revoke the citation judgment.
+        a.write(adverse/'global/stage/accepted.json',{**raw,'source_reviews':{'E001':{
+            **row,'verdict':'PASS','citation_checks':{k:{**row,'verdict':'PASS'} for k in a.nl0.EXTERNAL_CHECKS}}}})
+        self.assertIn('source:E001',reuse.select(current,[positive,adverse]))
+        a.write(adverse/'global/stage/accepted.json',raw)
+
+        graph['inferences'][0]['argument'][0]['text']+=' The same symmetry calculation.'
+        a.write(self.new/'nl0.json',graph)
+        changed=a.nl0.validate(self.new/'nl0.json',self.new/'spec.json')
+        self.assertIn('source:E001',reuse.select(changed,[positive,adverse]))
+
+    def test_optional_corruption_colds_only_verified_scope_or_the_whole_unknown_set(self):
+        adverse=self.root/'corrupt-packet'
+        a.prepare(self.old,self.problem,adverse)
+        synthetic_stage(adverse/'R001')
+        (adverse/'R001/stage/accepted.json').write_text('{')
+        out=self.root/'limited'
+        plan=a.prepare(self.new,self.problem,out,reuse_from=[self.campaign,adverse])
+        self.assertNotIn('packet:R001',plan['inherited'])
+        self.assertIn('packet:R002',plan['inherited'])
+        self.assertIn('target',plan['inherited'])
+        self.assertIn('packet:R001',str(plan['reuse_diagnostics']))
+
+        (adverse/'campaign.json').unlink()
+        index=reuse.ReviewIndex(self.data[2]['case_id'],[self.campaign,adverse])
+        cold=self.root/'cold';plan=a.prepare(self.new,self.problem,cold,review_index=index)
+        self.assertFalse(plan['inherited'])
+        self.assertIn('campaign.json',str(plan['reuse_diagnostics']))
+        synthetic_stage(cold/'R001')
+        index.extend_current([cold])
+        self.assertEqual(set(index.select(self.data)),{'packet:R001'})
+        with self.assertRaises(FileNotFoundError):
+            reuse.ReviewIndex(self.data[2]['case_id']).extend([adverse],optional=False)
+
+    def test_selected_receipt_corruption_stays_an_evidence_failure(self):
+        out=self.root/'selected'
+        plan=a.prepare(self.new,self.problem,out,reuse_from=[self.campaign])
+        selected=plan['inherited']['target']
+        (self.new/selected['path']).write_text('{}')
+        with self.assertRaisesRegex(ValueError,'Stale or escaping'):
+            a.global_acceptance(out)
+
     def test_prepare_one_hundred_packets_reads_a_hundred_prior_campaigns_once(self):
         graph = a.nl0.load(self.new/'nl0.json')
         first, last = graph['inferences']
@@ -383,6 +525,8 @@ class AuditReuseTests(AuditReuseFixture, unittest.TestCase):
                  'locations':(['nl0.json#/propositions/0/statement'] if early else
                               ['nl0.json#/inferences/1','spec.json#/definitions/0/definition'])}
             raw['source_reviews']['E001']={**row,'citation_checks':{k:row for k in a.nl0.EXTERNAL_CHECKS}}
+            if not early:
+                raw['definition_reviews']['D019']={**row,'locations':['spec.json#/definitions/0/definition']}
             stage=folder/'global/stage'
             a.write(stage/'accepted.json',raw)
             manifest=a.nl0.load(stage/'execution-manifest.json')

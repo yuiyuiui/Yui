@@ -101,61 +101,21 @@ def run(job, budget, audit_budget, progress, author_stage, repair_obligations, *
                                evidence=directory/'global-acceptance.json')
         return feedback
 
-    while True:
-        epoch+=1
-        author_number=len(prior)
-        # A restored global role uses the saved accepted draft and actual local
-        # findings; it does not restart the original proof from an empty prompt.
-        while True:
-            if issues and route_graph:
-                from frozen_graph import issue_owner
-                if derived or any(issue_owner(item)=='global' for item in issues['issues']):
-                    raise Request(issues,baseline=source,evidence=[Path(d)/'campaign.json' for d in prior],prior=prior)
-            if source is None or issues is not None:
-                author_number+=1
-                directory=root/'nl0'/f'{epoch:04d}-{author_number:04d}'
-                with sessions.use('nl0-author'):
-                    try:
-                        source=author_stage(job,directory,budget,baseline=source,obligations=issues,
-                                            check_handoff=rejected.check_submission)
-                    except Request as request:
-                        request.prior=list(prior)
-                        raise
-                issues=None
-            previous=rejected.match(source,'global')
-            if previous:
-                issues=global_feedback(source,Path(previous['review']['path']).parent)
-                continue
-            global_dir=root/'audit-a'/f'{epoch:04d}-{len(prior)+1:04d}'
-            problem=problem_inputs(job)
-            if review_index is None:
-                foundations=sorted(p.parent for p in (root/'audit-a-foundations').glob('*/campaign.json'))
-                review_index=audit_reuse.ReviewIndex(nl0.load(source/'spec.json')['case_id'],[*foundations,*prior])
-            global_plan=campaign.prepare(source,problem,global_dir,review_index=review_index)
-            progress(job['case'],'AUDIT_A_GLOBAL',directory=str(global_dir))
-            campaign.run(global_dir,budget=budget,audit_budget=audit_budget,only='global',sessions=sessions)
-            gate=campaign.global_acceptance(global_dir)
-            if gate['accepted']:break
-            rejected.record(global_dir,source,'global')
-            issues=global_feedback(source,global_dir);prior.append(global_dir)
-            review_index.extend((global_dir,))
-        sessions.close(['nl0-author','audit-a-global'],'GLOBAL_REVIEW_PASSED',[global_dir/'global-acceptance.json'])
-        prior.append(global_dir)
-        global_gate=bind(global_dir/'global-acceptance.json')
-        data=nl0.validate(source/'nl0.json',source/'spec.json');stop=threading.Event();outcomes={}
+    def review_packets(source, data, plan, global_gate, label, rids):
+        stop=threading.Event();outcomes={}
 
         def local(rid, history):
             own=source;own_data=data;revision=0
             while not stop.is_set():
                 previous=rejected.match(own,rid,data=own_data)
-                if not previous and not revision and 'packet:'+rid in global_plan['inherited']:
+                if not previous and not revision and 'packet:'+rid in plan['inherited']:
                     return {'case':own,'campaign':None,'rid':rid}
                 revision+=1
                 if previous:
                     path=Path(previous['review']['path']);directory=path.parents[2]
                     review=nl0.load(path)
                 else:
-                    directory=root/'audit-a'/f'local-{epoch:04d}-{rid}-{revision:04d}'
+                    directory=root/'audit-a'/f'local-{label}-{rid}-{revision:04d}'
                     prepared=campaign.prepare_packet(own,directory,rid,data=own_data,
                         review_index=review_index,global_gate=global_gate)
                     if 'packet:'+rid in prepared['inherited']:
@@ -164,14 +124,14 @@ def run(job, budget, audit_budget, progress, author_stage, repair_obligations, *
                     stage=directory/rid/'stage';result=json.loads((stage/'result.json').read_text())
                     try:require_review_execution(result,stage/'result.json',phase='audit-a-local')
                     except StageFailure as error:
-                        if not error.result.get('record_context_qualified'):raise
+                        if result['status']!='BLOCKED' or not error.result.get('record_context_qualified'):raise
                     review=json.loads((stage/'accepted.json').read_text())
-                    if review.get('verdict')=='PASS' and audit_reuse.all_pass(review):
+                    if result['status']=='ACCEPTED' and review.get('verdict')=='PASS' and audit_reuse.all_pass(review):
                         return {'case':own,'campaign':directory,'rid':rid}
                     rejected.record(directory,own,rid,data=own_data)
                     history.append(directory)
                 if stop.is_set():return None
-                author=root/'nl0'/f'local-{epoch:04d}-{rid}-{revision:04d}'
+                author=root/'nl0'/f'local-{label}-{rid}-{revision:04d}'
                 inputs=author/'inputs';inputs.mkdir(parents=True)
                 write(inputs/'packet.json',nl0.packet(own_data,rid))
                 write(inputs/'findings.json',review);manifest(inputs)
@@ -201,25 +161,30 @@ def run(job, budget, audit_budget, progress, author_stage, repair_obligations, *
                 stop.set()
                 raise
 
-        audit_budget.configure(len(data[4]))
+        audit_budget.configure(len(rids))
         progress(job['case'],'AUDIT_A_LOCAL',workers=audit_budget.configuration['effective'])
-        if data[4]:
+        if rids:
             with ThreadPoolExecutor(max_workers=audit_budget.configuration['effective']) as pool:
-                pending={rid:pool.submit(copy_context().run,run_local,rid) for rid in sorted(data[4])}
+                pending={rid:pool.submit(copy_context().run,run_local,rid) for rid in sorted(rids)}
                 for rid,future in pending.items():
                     outcomes[rid],history=future.result()
                     prior.extend(history)
-        # Collect independent outcomes on this version before changing the graph.
-        global_issues=[v for v in outcomes.values() if v and 'global' in v]
-        merged=root/'nl0'/f'merged-{epoch:04d}';copy_source(source,merged)
-        graph=json.loads((source/'nl0.json').read_text())
+        return outcomes
+
+    def merge_outcomes(source, merged, outcomes):
+        copy_source(source,merged)
+        graph=json.loads((source/'nl0.json').read_text());reviewed=[]
         for rid,value in outcomes.items():
             if value and 'case' in value:
                 patch=next(r for r in json.loads((value['case']/'nl0.json').read_text())['inferences'] if r['id']==rid)
                 graph['inferences']=[patch if r['id']==rid else r for r in graph['inferences']]
-                if value['campaign'] is not None:prior.append(value['campaign'])
+                if value['campaign'] is not None:reviewed.append(value['campaign'])
         write(merged/'nl0.json',graph);merged_data=nl0.validate(merged/'nl0.json',merged/'spec.json')
-        review_index.extend(prior)
+        prior.extend(reviewed)
+        review_index.extend(prior,optional=False)
+        review_index.extend_current(reviewed)
+        global_issues=[v for v in outcomes.values() if v and 'global' in v]
+        feedback=None
         if global_issues:
             indices={row['id']:index for index,row in enumerate(graph['inferences'])}
             located=[]
@@ -229,9 +194,60 @@ def run(job, budget, audit_budget, progress, author_stage, repair_obligations, *
                 note=rid+': '+outcome['global']['explanation']+'\nCurrent independent Audit A diagnosis: '+current
                 located.append({'id':f'ISSUE{len(located)+1:03d}','criterion':'structure',
                     'location':f'/graph/inferences/{indices[rid]}','note':note})
-            issues={'version':'yui-repair-obligations-1','baseline_input':'baseline.json',
+            feedback={'version':'yui-repair-obligations-1','baseline_input':'baseline.json',
                 'baseline_content_sha256':__import__('author_check').digest({'spec':nl0.load(merged/'spec.json'),'graph':graph}),
                 'issues':located}
+        return merged_data,feedback
+
+    while True:
+        epoch+=1
+        author_number=len(prior)
+        # A restored global role uses the saved accepted draft and actual local
+        # findings; it does not restart the original proof from an empty prompt.
+        while True:
+            if issues and route_graph:
+                from frozen_graph import issue_owner
+                if derived or any(issue_owner(item)=='global' for item in issues['issues']):
+                    raise Request(issues,baseline=source,evidence=[Path(d)/'campaign.json' for d in prior],prior=prior)
+            if source is None or issues is not None:
+                author_number+=1
+                directory=root/'nl0'/f'{epoch:04d}-{author_number:04d}'
+                with sessions.use('nl0-author'):
+                    try:
+                        source=author_stage(job,directory,budget,baseline=source,obligations=issues,
+                                            check_handoff=rejected.check_submission)
+                    except Request as request:
+                        request.prior=list(prior)
+                        raise
+                issues=None
+            previous=rejected.match(source,'global')
+            if previous:
+                issues=global_feedback(source,Path(previous['review']['path']).parent)
+                continue
+            global_dir=root/'audit-a'/f'{epoch:04d}-{len(prior)+1:04d}'
+            problem=problem_inputs(job)
+            if review_index is None:
+                foundations=sorted(p.parent for p in (root/'audit-a-foundations').glob('*/campaign.json'))
+                review_index=audit_reuse.ReviewIndex(nl0.load(source/'spec.json')['case_id'],foundations)
+                review_index.extend(prior,optional=False)
+            global_plan=campaign.prepare(source,problem,global_dir,review_index=review_index)
+            progress(job['case'],'AUDIT_A_GLOBAL',directory=str(global_dir))
+            campaign.run(global_dir,budget=budget,audit_budget=audit_budget,only='global',sessions=sessions)
+            gate=campaign.global_acceptance(global_dir)
+            if gate['accepted']:break
+            rejected.record(global_dir,source,'global')
+            issues=global_feedback(source,global_dir);prior.append(global_dir)
+            review_index.extend((global_dir,),optional=False)
+        sessions.close(['nl0-author','audit-a-global'],'GLOBAL_REVIEW_PASSED',[global_dir/'global-acceptance.json'])
+        prior.append(global_dir)
+        review_index.extend_current((global_dir,))
+        global_gate=bind(global_dir/'global-acceptance.json')
+        data=nl0.validate(source/'nl0.json',source/'spec.json')
+
+        outcomes=review_packets(source,data,global_plan,global_gate,f'{epoch:04d}',data[4])
+        merged=root/'nl0'/f'merged-{epoch:04d}'
+        merged_data,issues=merge_outcomes(source,merged,outcomes)
+        if issues:
             source=merged
             continue
         previous=rejected.match(merged,'global',data=merged_data)
@@ -242,14 +258,32 @@ def run(job, budget, audit_budget, progress, author_stage, repair_obligations, *
         if any(rejected.match(merged,rid,data=merged_data) for rid in merged_data[4]):
             source=merged
             continue
+
         final=root/'audit-a'/f'final-{epoch:04d}'
-        campaign.prepare(merged,problem,final,review_index=review_index)
-        # Every scope must be inherited from an actual current reviewed version.
-        campaign.run(final,budget=budget,audit_budget=audit_budget,sessions=sessions)
-        accepted=campaign.collect(final,None)
+        final_plan=campaign.prepare(merged,problem,final,review_index=review_index)
+        campaign.run(final,budget=budget,audit_budget=audit_budget,only='global',sessions=sessions)
+        gate=campaign.global_acceptance(final)
+        prior.append(final)
+        if not gate['accepted']:
+            rejected.record(final,merged,'global',data=merged_data)
+            source=merged
+            issues=global_feedback(merged,final)
+            review_index.extend((final,),optional=False)
+            continue
+        review_index.extend_current((final,))
+
+        missing=[rid for rid in merged_data[4] if 'packet:'+rid not in final_plan['inherited']]
+        supplement=review_packets(merged,merged_data,final_plan,bind(final/'global-acceptance.json'),
+                                  f'{epoch:04d}-final',missing) if missing else {}
+        if any('global' in value or value['case']!=merged for value in supplement.values()):
+            source=root/'nl0'/f'merged-{epoch:04d}-final'
+            _,issues=merge_outcomes(merged,source,supplement)
+            continue
+        accepted=campaign.collect(final,None,reviewed_packets={rid:value['campaign'] for rid,value in supplement.items()})
         if not (accepted['full_acceptance'] or accepted.get('conditional_acceptance')):
-            raise StageFailure('AUDIT_A_MERGE_REJECTED','Merged source is not the actual accepted set of reviewed versions',evidence=final/'inspection.json')
-        current_rids={r['id'] for r in graph['inferences']}
+            raise StageFailure('INVALID_AUDIT_MERGE','Complete passing reviews did not assemble into usable Audit A evidence',
+                               evidence=final/'inspection.json')
+        current_rids=set(merged_data[4])
         obsolete={role for role in sessions.roles if role.startswith(('audit-a:','nl0-author:'))
             and role.split(':',1)[1] not in current_rids}
         sessions.close_all('LOCAL_REVIEWS_PASSED',[final/'inspection.json'],superseded=obsolete)

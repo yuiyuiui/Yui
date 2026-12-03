@@ -39,6 +39,8 @@ def synthetic_stage(directory, *, global_verdict='PASS', local_verdict='PASS'):
             if 'structure' not in scopes:raw.pop('structure_review')
         docs={name:reuse.sha(directory/name) for name in ['spec.json','nl0.json']}
         if selected.is_file():docs[selected.name]=reuse.sha(selected)
+    objections=directory/'review-objections.json'
+    if objections.is_file():docs[objections.name]=reuse.sha(objections)
     exposure={'status':'NATIVE-CODEX-CONTEXT-CHECK-PASSED','configured_model':__import__('native_carrier').MODEL,'errors':[]}
     result={'status':'ACCEPTED','execution_health':'NO_RECORDED_FAULT','usage':{'complete':True},'exposure':exposure,'temporary_workspace_removed':True}
     for name,value in [('accepted.json',raw),('result.json',result),('exposure-audit.json',exposure),

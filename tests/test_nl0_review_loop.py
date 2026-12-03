@@ -33,8 +33,16 @@ class NL0ReviewLoopTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def exercise(self,global_failure=False,global_escalation=False,both_local_fail=False,remove_blocked_node=False,
-                 source=None,repeat=None,route_graph=False,seed=None):
+                 source=None,repeat=None,route_graph=False,seed=None,merge_review=None,missing_packet=False):
         source=source or harness_support.CORE/'tests/fixtures/closed-addition'
+        if merge_review:
+            from basis_fixtures import add_external_applications, artifact, dependency
+            fixture=self.root/'merge-fixture';loop.copy_source(source,fixture);source=fixture
+            graph=campaign.nl0.load(source/'nl0.json');spec=campaign.nl0.load(source/'spec.json')
+            text=source/'citation.txt';text.write_text('For every natural number a, a+0=a.\n')
+            add_external_applications(graph,artifact(dependency(category=2)),[{'path':text.name,'sha256':bind(text)['sha256']}])
+            campaign.nl0.usage.bind(graph,{row['path'] for row in spec['inputs']})
+            write(source/'nl0.json',graph)
         node_count=len(json.loads((source/'nl0.json').read_text())['inferences'])
         turns=threading.Barrier(node_count) if both_local_fail else None
         def author(job,directory,budget,*,baseline=None,obligations=None,check_handoff=None):
@@ -98,7 +106,24 @@ class NL0ReviewLoopTests(unittest.TestCase):
                 failed=(role=='audit-a-global' and (global_failure or seed in {'global','merge'})
                         and (n==1 or repeat=='cycle' and n==2))
                 local_failed=(role.startswith('audit-a:') and n==1 and (both_local_fail or role=='audit-a:R001'))
+                if merge_review=='repair' and role=='audit-a:R002' and n==2:
+                    self.assertIn('-final-',stage.logs.parent.parent.name)
+                    local_failed=True
                 result,artifact=synthetic_stage(stage.logs.parent,global_verdict='FAIL' if failed else 'PASS',local_verdict='FAIL' if local_failed else 'PASS')
+                if merge_review and role=='audit-a-global':
+                    selection=campaign.nl0.load(stage.logs.parent/'review-selection.json')
+                    if 'source:E001' in selection['required_scopes']:
+                        final=stage.logs.parent.parent.name.startswith('final-')
+                        row={'verdict':'FAIL' if final and merge_review=='reject' else 'PASS',
+                            'notes':'Synthetic source review of the assembled graph.',
+                            'locations':['nl0.json#/propositions/0/source']}
+                        artifact['source_reviews']['E001']={**row,'citation_checks':{key:row for key in campaign.nl0.EXTERNAL_CHECKS}}
+                if merge_review and role.startswith('audit-a:'):
+                    packet=campaign.nl0.load(stage.logs.parent/'packet.json')
+                    check=next(iter(artifact['checks'].values()))
+                    apps={app['id']:{**check,'input':app['input'],'bindings_review':check,'hypothesis_reviews':[],
+                        'conclusion_review':check,'bridges':[]} for app in packet['inference']['applications']}
+                    if apps:artifact['external_applications']=apps
                 if remove_blocked_node and role=='audit-a:R001' and n==1:
                     packet=json.loads((stage.logs.parent/'packet.json').read_text());location='/inference/argument/0/text'
                     finding={'verdict':'FAIL','explanation':'Synthetic located shared-context defect.',
@@ -120,7 +145,15 @@ class NL0ReviewLoopTests(unittest.TestCase):
         initial_source=source
         if seed:
             initial_source=self.root/'initial-source';loop.copy_source(source,initial_source)
-        with patch.object(ArtifactStage,'_execute',execute):
+        prepare=campaign.prepare
+        def prepare_with_cache_miss(case,problem,out,**options):
+            if missing_packet and out.name=='final-0001':
+                items=options['review_index'].items
+                for key in list(items):
+                    if key[0]=='packet:R002':del items[key]
+            return prepare(case,problem,out,**options)
+
+        with patch.object(ArtifactStage,'_execute',execute), patch.object(campaign,'prepare',prepare_with_cache_miss):
             prior=[]
             if seed:
                 directory=self.root/'audit-a/0001-0001'
@@ -208,6 +241,43 @@ class NL0ReviewLoopTests(unittest.TestCase):
         self.assertEqual(len(self.repair_reports),1)
         original=case_runner.repair_obligations(self.root/'nl0/merged-0002',self.root/'audit-a/0001-0001')
         self.assertEqual(self.repair_reports,[original])
+
+    def assert_final_rejection_retains_siblings(self, missing):
+        from graph_repair import Request
+        with self.assertRaises(Request) as caught:
+            self.exercise(merge_review='reject',missing_packet=missing,route_graph=True)
+        request=caught.exception
+        merged=campaign.nl0.load(request.baseline/'nl0.json')
+        self.assertIn('Local explanation completed.',merged['inferences'][0]['argument'][0]['text'])
+        self.assertTrue(any('/graph/propositions/0/source'==row['location'] for row in request.obligations['issues']))
+        final=next(p for p in request.prior if p.name.startswith('final-'))
+        self.assertTrue((final/'rejected-review.json').is_file())
+        self.assertFalse((final/'R002/stage/result.json').exists())
+        self.assertEqual(self.counts['audit-a:R002'],1)
+
+    def test_new_final_global_rejection_returns_even_with_all_local_receipts(self):
+        self.assert_final_rejection_retains_siblings(False)
+
+    def test_new_final_global_rejection_returns_before_collecting_any_missing_packets(self):
+        self.assert_final_rejection_retains_siblings(True)
+
+    def test_final_global_pass_dispatches_only_the_missing_packet_and_collects_its_fresh_receipt(self):
+        result=self.exercise(merge_review='pass',missing_packet=True)
+        self.assertEqual(self.counts['audit-a-global'],2)
+        self.assertEqual(self.counts['audit-a:R001'],2)  # original rejection and local repair
+        self.assertEqual(self.counts['audit-a:R002'],2)  # original and exact merged packet
+        receipt=campaign.nl0.load(result['audit_a'])
+        self.assertEqual(receipt['source_reviews']['E001']['verdict'],'PASS')
+        self.assertEqual(receipt['inference_reviews']['R002']['verdict'],'PASS')
+
+    def test_failed_supplemental_packet_repairs_its_body_and_preserves_passed_sibling(self):
+        result=self.exercise(merge_review='repair',missing_packet=True)
+        self.assertEqual(self.counts['nl0-author:R002'],1)
+        self.assertEqual(self.counts['audit-a:R002'],3)
+        self.assertEqual(self.counts['audit-a:R001'],2)
+        graph=campaign.nl0.load(result['graph'])
+        self.assertTrue(all('Local explanation completed.' in row['argument'][0]['text']
+                            for row in graph['inferences']))
 
     def test_changed_original_evidence_sends_unchanged_proof_for_new_independent_review(self):
         self.exercise(global_failure=True,repeat='evidence')

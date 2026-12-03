@@ -327,6 +327,24 @@ def verify_global_overview(out,plan):
         raise ValueError('Global overview differs from its bound exhaustive canonical projection')
 
 
+def review_objections(directory, objections):
+    if not objections:return ''
+    rows={}
+    for scope,hits in objections.items():
+        rows[scope]=[]
+        for hit in hits:
+            receipt=Path(hit['directory'])/'stage/accepted.json'
+            if bind(receipt)['sha256']!=hit['raw_sha256']:
+                raise ValueError('Indexed Audit A objection changed')
+            rows[scope].append({'judgment':hit['row'],'selector':hit['selector'],
+                'receipt_sha256':hit['raw_sha256'],'graph_sha256':hit['graph']['sha256'],
+                'spec_sha256':hit['spec']['sha256']})
+    write(directory/'review-objections.json',rows)
+    return ('\nRead review-objections.json for the assigned items with original objections and their exact locations. '
+            'Those locations refer to the recorded reviewed version. Independently resolve each objection against '
+            'the current evidence. Cite the actual mathematical evidence for your judgment.\n')
+
+
 def prepare(case, problem, out, *, reuse_from=(), review_index=None, foundation_only=False):
     case, problem, out = [Path(p).resolve() for p in (case, problem, out)]
     data = nl0.validate(case/'nl0.json', case/'spec.json',global_only=foundation_only)
@@ -340,7 +358,8 @@ def prepare(case, problem, out, *, reuse_from=(), review_index=None, foundation_
     if not foundation_only:scopes+=['structure',*['packet:'+rid for rid in data[4]]]
     if review_index is None:
         review_index=audit_reuse.ReviewIndex(data[2]['case_id'],reuse_from)
-    hits=review_index.select(data,scopes)
+    objections={}
+    hits=review_index.select(data,scopes,objections=objections)
     out.mkdir(parents=True, exist_ok=False)
     shutil.copyfile(__file__, out/'controller.py.snapshot.txt')
     g = out/'global'; g.mkdir()
@@ -361,15 +380,18 @@ def prepare(case, problem, out, *, reuse_from=(), review_index=None, foundation_
     required=[key for key in scopes if key not in hits and not key.startswith('packet:')]
     write(g/'review-selection.json',{'required_scopes':required,'context_policy':audit_reuse.SCOPED_VERSION,
         'foundation_only':foundation_only,
-        'instruction':'Review only these assigned items. Other judgments are inherited outside this fresh context; no prior verdicts are supplied.'})
+        'instruction':'Review only these assigned items. Prior passing judgments are kept outside this fresh context.'})
+    followup=review_objections(g,{key:objections[key] for key in required if key in objections})
     manifest(g)
     prompt=GLOBAL+'\nReview only review-selection.json required_scopes; omit unassigned target/structure rows and leave unassigned D/E/M entries out of their maps.\n'
-    (g/'prompt.txt').write_text(prompt + (FOUNDATION_REVIEW if foundation_only else ''))
+    (g/'prompt.txt').write_text(prompt + (FOUNDATION_REVIEW if foundation_only else '') + followup)
     jobs = [{'id':'global','library':True,'required_scopes':required}]
     for rid in sorted(data[4]) if not foundation_only else ():
         directory=out/rid;directory.mkdir()
         write(directory/'packet.json',nl0.packet(data,rid))
-        manifest(directory);(directory/'prompt.txt').write_text(PACKET)
+        scope='packet:'+rid
+        followup=review_objections(directory,{scope:objections[scope]} if scope in objections else {})
+        manifest(directory);(directory/'prompt.txt').write_text(PACKET+followup)
         jobs.append({'id':rid,'library':False})
     inherited={scope:audit_reuse.materialize(hit,case) for scope,hit in hits.items()}
     # Validate transported evidence before spending model calls on remaining work.
@@ -380,6 +402,8 @@ def prepare(case, problem, out, *, reuse_from=(), review_index=None, foundation_
           'context_policy':audit_reuse.SCOPED_VERSION,
           'reuse_policy':'Explicit same-case prior campaigns; warm costs retained, not a cold benchmark.'}
     if foundation_only:plan['foundation_only']=True
+    if review_index.diagnostics:
+        plan['reuse_diagnostics']=[item for rows in review_index.diagnostics.values() for item in rows]
     write(out/'campaign.json',plan)
     return plan
 
@@ -417,12 +441,14 @@ def prepare_packet(case, out, rid, *, data, review_index, global_gate):
             and gate['public_scope_sha256']!=public_scope_digest(data)):
         raise ValueError('Local packet belongs to a different public graph than the approved Audit A gate')
     scope = 'packet:'+rid
-    hits = review_index.select(data, (scope,))
+    objections = {}
+    hits = review_index.select(data, (scope,), objections=objections)
     directory = out/rid
     directory.mkdir(parents=True, exist_ok=False)
     write(directory/'packet.json', nl0.packet(data, rid))
+    followup=review_objections(directory,objections)
     manifest(directory)
-    (directory/'prompt.txt').write_text(PACKET)
+    (directory/'prompt.txt').write_text(PACKET+followup)
     inherited = {}
     for key, hit in hits.items():
         inheritance = audit_reuse.materialize(hit, case)
@@ -566,7 +592,7 @@ def run(out, timeout=None, budget=None, *, audit_budget=None, only=None, session
     return report
 
 
-def collect(out, controls):
+def collect(out, controls, *, reviewed_packets=None):
     out=Path(out).resolve(); plan=json.loads((out/'campaign.json').read_text())
     if plan.get('foundation_only'):
         raise ValueError('A scoped foundation review cannot issue complete Audit A')
@@ -575,6 +601,22 @@ def collect(out, controls):
     for name in ['graph','spec']:
         if bind(plan[name]['path']) != plan[name]: raise ValueError('Source changed after review preparation')
     data=nl0.validate(case/'nl0.json',case/'spec.json')
+    stages={job['id']:out/job['id']/'stage' for job in plan['jobs']}
+    for rid,assignment in (reviewed_packets or {}).items():
+        assignment=Path(assignment).resolve()
+        packet_plan=nl0.load(assignment/'campaign.json')
+        directory=assignment/rid
+        if (rid not in data[4] or 'packet:'+rid in plan['inherited']
+                or packet_plan['jobs']!=[{'id':rid,'library':False}]
+                or any(packet_plan[k]!=plan[k] for k in ('case','graph','spec'))
+                or packet_plan['global_gate']!=bind(out/'global-acceptance.json')):
+            raise ValueError('Supplemental Audit A review belongs to a different assignment: '+rid)
+        packet=directory/'packet.json';stage=directory/'stage'
+        if (nl0.load(packet)!=nl0.packet(data,rid)
+                or nl0.load(stage/'execution-manifest.json')['task_documents'].get(packet.name)!=bind(packet)['sha256']):
+            raise ValueError('Supplemental Audit A review saw a different packet: '+rid)
+        validate_review(nl0.load(stage/'accepted.json'),directory,False)
+        stages[rid]=stage
     reports={};evidence={};qualifications=[]
     index_repairs=[]
     def inherited_review(scope):
@@ -591,7 +633,7 @@ def collect(out, controls):
         original=cached['record'].get('index_repair',{}).get('original')
         return [binding,*([original] if original else []),*cached['record']['previous'].values()]
     for job in plan['jobs']:
-        directory=out/job['id']/'stage'
+        directory=stages[job['id']]
         if 'packet:'+job['id'] in plan.get('inherited',{}):
             inherited,cached=inherited_review('packet:'+job['id'])
             reports[job['id']]=cached['raw']
@@ -662,7 +704,7 @@ def collect(out, controls):
         actual['external_applications']={}
         actual['background_notes']=json.loads(json.dumps(
             audit_reuse.validate(case,inherited,data,'packet:'+rid)['background_notes'] if inherited
-            else background.available(row.get('background_notes'),packet,out/rid/'stage')))
+            else background.available(row.get('background_notes'),packet,stages[rid])))
         library_evidence=[]
         for note in actual['background_notes']:
             if note['kind']!='mathlib':continue
@@ -670,7 +712,7 @@ def collect(out, controls):
                 if inherited:
                     if ev not in library_evidence:library_evidence.append(ev)
                     continue
-                original=out/rid/'stage'/ev['path']
+                original=stages[rid]/ev['path']
                 copied=case/'review-evidence'/out.name/rid/ev['path']
                 if not original.is_file() or bind(original)['sha256']!=ev['sha256']:raise ValueError('Background source evidence changed')
                 copied.parent.mkdir(parents=True,exist_ok=True)
@@ -678,7 +720,7 @@ def collect(out, controls):
                 if not copied.exists():shutil.copyfile(original,copied)
                 ev['path']=str(copied.relative_to(case))
                 if ev not in library_evidence:library_evidence.append(ev)
-        trace=out/rid/'stage/tools.jsonl'
+        trace=stages[rid]/'tools.jsonl'
         review_trace=None
         if trace.is_file():
             copied=case/'review-evidence'/out.name/rid/'tools.jsonl'
@@ -693,7 +735,7 @@ def collect(out, controls):
                 'hypothesis_reviews':[judgment(v,evidence[rid]) for v in app['hypothesis_reviews']],
                 'conclusion_review':judgment(app['conclusion_review'],evidence[rid]),'bridges':app['bridges']}
         actual['replay']={'packet_sha256':packet['packet_sha256'],'mode':background.MODE,
-            'carrier':str(out/rid/'stage'),'prior_exposure':[],
+            'carrier':str(stages[rid]),'prior_exposure':[],
             'library_evidence':library_evidence,
             'read_materials':list(dict.fromkeys(['packet:'+packet['packet_sha256']]+['mathlib-evidence:'+e['sha256'] for e in library_evidence]))}
         if review_trace is not None:actual['replay']['review_trace']=review_trace
