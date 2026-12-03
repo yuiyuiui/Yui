@@ -539,11 +539,17 @@ class ArtifactStage(pilot.Stage):
             return result
         started = time.monotonic()
         try:
-            if name not in self.tool_names:
+            review_missing=(guard and name=='report_obstacle' and isinstance(args,dict)
+                            and args.get('status')=='MISSING_SOURCE_STATEMENT')
+            if name not in self.tool_names and not review_missing:
                 raise PermissionError('Tool is not allowed')
             if self.accepted is not None:
                 raise ValueError('Stage is already complete')
-            if name=='check_imported_lean':
+            if review_missing:
+                result={'accepted':False,'stage_complete':False,'feedback_kind':'candidate_rejected',
+                    'error':'Record UNVERIFIED for the affected review item with the exact missing source location. '
+                            'Continue the other assigned checks and submit the actual review.'}
+            elif name=='check_imported_lean':
                 import lean_imports
                 if self.mode=='basis-frontier' and args.get('candidate') is not None:
                     raise ValueError('Foundation discovery reads existing source; select the complete natural-language route with the owner before writing a port')

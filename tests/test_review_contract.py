@@ -4,6 +4,7 @@ from copy import deepcopy
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from review_contract import ReviewContract, ReviewProgressGuard
 from clean_stage import ArtifactStage
@@ -155,6 +156,23 @@ class ReviewCompletionTests(unittest.TestCase):
             self.assertTrue(result['stage_complete'])
             self.assertEqual(stage.accepted['checks']['b']['verdict'],'UNVERIFIED')
         finally:shutil.rmtree(stage.work)
+
+    def test_review_missing_source_obstacle_returns_to_its_own_assessment(self):
+        stage=ArtifactStage(self.root/'stage','Synthetic source-review control.',phase='review',library=False,validator=self.c)
+        report={'status':'MISSING_SOURCE_STATEMENT','location':'E001, printed page 80',
+                'explanation':'A displayed formula is unreadable.','basis':'No legible source page.',
+                'partial_progress':'The printed location is known.'}
+        try:
+            self.assertNotIn('report_obstacle',stage.tool_names)
+            with patch('material_exchange.request') as request:
+                reply=stage.dispatch('report_obstacle',report)
+                request.assert_not_called()
+            self.assertFalse(reply['accepted'])
+            self.assertFalse(reply['stage_complete'])
+            self.assertIn('UNVERIFIED',reply['error'])
+            self.assertIsNone(stage.accepted)
+            self.assertEqual(self.c.progress()['remaining'],['/checks/a','/checks/b'])
+        finally:stage.release_resources('USER_CANCELLED')
 
 
 class QualificationTests(unittest.TestCase):
