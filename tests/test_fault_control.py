@@ -290,6 +290,130 @@ class FaultControlTests(FaultFixture,unittest.TestCase):
         self.assertFalse(thread.is_alive());self.assertEqual(outcomes,['user_cancelled'])
 
 
+class GapDecisionTests(FaultFixture,unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        import jobs
+        from controller_common import bind
+        from harness_support import PROFILES
+        self.proof=self.root/'problem.md';self.proof.write_text('Use the identity and then substitute.\n')
+        self.clarification=self.root/'note.md';self.clarification.write_text('Use the identity before substitution.\n')
+        job=jobs.prepare(self.proof,track='nl0',profiles=PROFILES,output=self.root/'run')
+        self.run_root=Path(job['root'])
+        self.recorder=execution.Recorder(self.run_root,'gap-test',{},time_budget_seconds=30)
+        self.addCleanup(self.recorder.close,'CANCELLED')
+        self.waiter=faults.Gate(self.run_root/'author/gap-decision',recorder=self.recorder,stage='gap-decision',notify=self.notifier)
+        self.checkpoint={'owner_lock':bind(self.recorder.owner_lock),'source':bind(self.run_root/'inputs/problem.md'),
+            'native_call':{'thread_id':'own-thread','turn_id':'own-turn','call_id':'own-call'},
+            'carrier':execution.identity(os.getpid()),'drafts':[bind(self.proof)]}
+
+    def tearDown(self):
+        self.doCleanups()
+        super().tearDown()
+
+    def pause(self, wait, **kwargs):
+        self.waiter.wait=lambda _:wait(self.waiter.state['incident'])
+        return self.waiter.pause({'code':'workflow_blocked','message':'GAP fixture'},resumable=False,
+            checkpoint=self.checkpoint,decisions=('continue','stop'),**kwargs)
+
+    def test_exact_incident_single_decision_and_no_other_resume_entry(self):
+        from gap_exchange import decide
+        def choose(incident):
+            with self.assertRaisesRegex(ValueError,'exactly one GAP'):
+                decide(self.run_root,'0'*32,'stop')
+            with self.assertRaisesRegex(ValueError,'Supply --clarification'):
+                decide(self.run_root,incident,'continue')
+            with self.assertRaisesRegex(ValueError,'gap-decision'):
+                faults.resume(self.run_root,incident)
+            with self.assertRaisesRegex(ValueError,'does not authorize'):
+                faults.final_decision(self.run_root,incident,'stop')
+            result=decide(self.run_root,incident,'continue',self.clarification)
+            self.assertFalse(result['consumed'])
+            with self.assertRaisesRegex(ValueError,'already has a decision'):
+                decide(self.run_root,incident,'stop')
+        state=self.pause(choose)
+        self.assertEqual(state['state'],'USER_DECIDED')
+        self.assertEqual(self.waiter.clarification,self.clarification.read_text())
+        with self.assertRaisesRegex(ValueError,'Consumed: True'):
+            decide(self.run_root,state['incident'],'stop')
+
+    def test_tampered_clarification_is_rejected_at_consumption(self):
+        from gap_exchange import decide
+        def choose(incident):
+            if self.waiter.state.get('decision_rejected'):
+                self.assertIn('Clarification bytes changed',self.waiter.state['decision_rejected'])
+                self.cancel(self.waiter)
+            else:
+                result=decide(self.run_root,incident,'continue',self.clarification)
+                request=json.loads(Path(result['decision']['path']).read_text())
+                Path(request['clarification']['path']).write_text('Changed after publication.')
+        with self.assertRaises(execution.Cancelled):self.pause(choose)
+        self.assertEqual(self.waiter.state['state'],'CANCELLED')
+        self.assertNotIn('control',self.waiter.state)
+
+    def test_wrong_call_and_changed_job_are_rejected(self):
+        from gap_exchange import decide
+        root=self.run_root
+        def choose(incident):
+            if self.waiter.state.get('decision_rejected'):
+                self.assertIn('waiting GAP call',self.waiter.state['decision_rejected'])
+                self.cancel(self.waiter);return
+            job=root/'job.json';frozen=job.read_bytes();job.write_bytes(frozen+b' ')
+            try:
+                with self.assertRaisesRegex(ValueError,'job binding changed'):decide(root,incident,'stop')
+            finally:job.write_bytes(frozen)
+            result=decide(root,incident,'stop')
+            path=Path(result['decision']['path']);request=json.loads(path.read_text())
+            request['native_call']['turn_id']='wrong-turn'
+            execution.atomic(path,request)
+        with self.assertRaises(execution.Cancelled):self.pause(choose)
+        self.assertNotIn('control',self.waiter.state)
+
+    def test_unreachable_owner_reports_saved_draft_and_consumption_state(self):
+        from gap_exchange import decide
+        def choose(incident):
+            table=execution.process_table();table[os.getpid()]['stat']='Z'
+            with patch.object(execution,'process_table',return_value=table):
+                with self.assertRaisesRegex(ValueError,r'owner has exited.*Consumed: False.*Saved drafts:'):
+                    decide(self.run_root,incident,'stop')
+            self.cancel(self.waiter)
+        with self.assertRaises(execution.Cancelled):self.pause(choose)
+        self.assertEqual(self.proof.read_text(),'Use the identity and then substitute.\n')
+
+    def test_budget_expires_before_consumption_and_preserves_incident(self):
+        from gap_exchange import decide
+        def choose(incident):
+            decide(self.run_root,incident,'stop')
+            self.recorder.deadline=time.monotonic()-.01
+        with self.assertRaises(execution.CaseDeadlineExceeded):self.pause(choose)
+        event=self.waiter.state
+        self.assertEqual(event['state'],'EXPIRED');self.assertNotIn('control',event)
+        with self.assertRaisesRegex(ValueError,r'State: EXPIRED.*Decision published: True. Consumed: False'):
+            decide(self.run_root,event['incident'],'continue',self.clarification)
+
+    def test_stage_deadline_expires_during_wait(self):
+        with self.assertRaises(faults.GapWaitDeadline):
+            self.pause(lambda _: self.fail('Expired stage cannot accept a decision'),stage_deadline=time.monotonic()-.01)
+        self.assertEqual(self.waiter.state['state'],'EXPIRED')
+
+    def test_cancellation_during_decision_validation_wins_before_consumption(self):
+        import gap_exchange
+        from threading import Thread
+        original=gap_exchange.read_decision
+        def cancel_during_validation(row, request):
+            clarification=original(row,request)
+            thread=Thread(target=execution.request_cancel,args=(self.run_root,))
+            thread.start();thread.join(3)
+            self.assertFalse(thread.is_alive())
+            return clarification
+        def choose(incident):
+            gap_exchange.decide(self.run_root,incident,'stop')
+            stack=patch.object(gap_exchange,'read_decision',cancel_during_validation)
+            stack.start();self.addCleanup(stack.stop)
+        with self.assertRaises(execution.Cancelled):self.pause(choose)
+        self.assertEqual(self.waiter.state['state'],'CANCELLED');self.assertNotIn('control',self.waiter.state)
+
+
 class ActualTurnTreatmentTests(FaultFixture,unittest.TestCase):
     def trial(self, errors):
         t=native_carrier.NativeCarrier.__new__(native_carrier.NativeCarrier)

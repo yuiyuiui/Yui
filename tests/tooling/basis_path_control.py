@@ -43,6 +43,15 @@ def call(name, **arguments):
     return 'text(await tools.'+name+'('+json.dumps(arguments)+'));'
 
 
+def gap_report(status, consumer):
+    return dict(status=status,location=consumer,
+        basis='A needed equality was not obtained in the attempted order.',
+        explanation='The last implication is still unsupported.',partial_progress=NOTE,
+        source_chain={'source':{'from_task':'problem.md','start_line':1,'end_line':1},
+            'operation_order':['Apply the additive identity at a','Substitute a=b'],
+            'consumer':consumer,'failed_step':'The attempted substitution omitted the additive identity.'})
+
+
 def author_code(stage):
     folder = tests/'fixtures/closed-addition'
     spec=ir.load(folder/'spec.json');graph=ir.load(folder/'nl0.json')
@@ -101,10 +110,11 @@ def author_code(stage):
                 graph['propositions']+=split['propositions']
                 graph['inferences'][1:]=split['inferences']
     if mode=='local-gap' and stage.mode==fg.LOCAL:
-        return call('report_obstacle',status='SUBSTANTIVE_GAP',location='R002 last implication',
-            basis='The supplied statements do not imply the requested implication.',
-            explanation='The obligations conflict at the last inference even after consulting all available roots.',
-            partial_progress='The earlier symmetry node can still be retained.')
+        proof={k:graph['inferences'][0][k] for k in ('id',*fg.BODY_FIELDS)}
+        report=gap_report('SUBSTANTIVE_GAP','R002')
+        incomplete={key:value for key,value in report.items() if key != 'source_chain'}
+        return (call('check_draft',artifact={'local_proofs':[proof]})+call('report_obstacle',**incomplete)
+                +call('report_obstacle',**report))
     if graph_continuation or mode in {'local-edge','first-pass-edge','relabel-closed','relabel-residual'}:
         if graph_continuation:
             first,last=graph['inferences']
@@ -357,7 +367,13 @@ def scripted(stage):
             if row['category']!=4:row['lean']['proof']=None
         if mode=='evidence-repair' and requests[stage.logs]==1:
             return call('save_basis_draft',artifact=route)+call('prepare_basis_graph',candidate=stage.validator.attempt+1,prove=False)
-        return call('save_basis_draft',artifact=route)+call('prepare_basis_graph',candidate=stage.validator.attempt+1,prove=False)+call('submit_draft',artifact=value)
+        save=call('save_basis_draft',artifact=route)
+        if mode=='gap-continue':
+            report=gap_report('SUSPECTED_GAP','B067')
+            save+=('const gap = await tools.report_obstacle('+json.dumps(report)+');'
+                   'text(gap); if (!JSON.stringify(gap).includes("Apply the additive identity before substitution")) '
+                   'throw new Error("Missing operator clarification");')
+        return save+call('prepare_basis_graph',candidate=stage.validator.attempt+1,prove=False)+call('submit_draft',artifact=value)
     if stage.mode=='basis-frontier':
         item=json.loads(stage.task_inputs['frontier-item.json'])
         return call('submit_draft',artifact={'route':'derivation','statement':item['statement'],'argument':NOTE,
@@ -538,10 +554,21 @@ if __name__ == '__main__':
                                 'relabel-residual':'accept-conditional','planned-stop':'stop','planned-continue':'continue'}.get(mode,mode)
                         subprocess.run(gate.state['decisions'][action],check=True,capture_output=True,timeout=15)
                 gate.wait=choose
+            elif gate.stage=='gap-decision' and mode in {'gap-continue','local-gap'}:
+                def choose(_):
+                    assert fixture.stage.accepted is None
+                    count=len(fixture.calls)
+                    command=list(gate.state['decisions']['continue' if mode=='gap-continue' else 'stop'])
+                    if mode=='gap-continue':
+                        note=run/'operator.md';note.write_text('Apply the additive identity before substitution.')
+                        command[-1]=str(note)
+                    subprocess.run(command,check=True,capture_output=True,timeout=15)
+                    assert count==len(fixture.calls)
+                gate.wait=choose
             else:
                 status=error.get('outcome',{}).get('status') if isinstance(error,dict) else None
                 expected={'late':'BASIS_REVISION_REQUIRED','late-proof':'BASIS_REVISION_REQUIRED','first-pass':'BASIS_SEMANTIC_NONPASS',
-                          'deadline-decision':'UNFINISHED','local-gap':'SUBSTANTIVE_GAP','first-pass-edge':'NL0_GRAPH_REVISION_REQUIRED'}
+                          'deadline-decision':'UNFINISHED','first-pass-edge':'NL0_GRAPH_REVISION_REQUIRED'}
                 if status!=expected.get(mode) or mode not in expected:
                     unexpected.append((gate.stage,str(error)[:3000]))
                 def cancel(_):

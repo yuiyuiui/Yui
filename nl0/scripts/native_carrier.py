@@ -192,6 +192,9 @@ class NativeCarrier:
                     append(self.logs/'controller.jsonl',{'event':'exact_tool_result_redelivered',
                         'call_id':call_id,'tool':params['tool'],'dispatch_repeated':False})
                 else:
+                    if params['tool']=='report_obstacle':
+                        self.active_tool_call={'thread_id':self.thread_id,'turn_id':params['turnId'],
+                            'call_id':call_id,'arguments_sha256':self.recovery_calls[call_id]['arguments_sha256']}
                     try:
                         if params['tool']==native_recovery.TOOL:
                             result=native_recovery.read(self,params['arguments'])
@@ -204,6 +207,8 @@ class NativeCarrier:
                             'code':-32800,'message':'Explicit whole-case budget exhausted'}})+'\n')
                         self.proc.stdin.flush()
                         raise
+                    finally:
+                        self.active_tool_call=None
                     self.completed_tool_calls=getattr(self,'completed_tool_calls',0)+1
                     if execution:execution.task(self.execution_task,completed_tool_calls=self.completed_tool_calls,
                         last_completed_tool=params['tool'],last_tool_completed_at_utc=now())

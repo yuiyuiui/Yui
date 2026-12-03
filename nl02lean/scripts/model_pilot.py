@@ -694,7 +694,8 @@ class Stage(carrier.NativeCarrier):
             except Exception as error:result['execution_fault']='Proof-round retirement unconfirmed: '+str(error)
         except execution.Cancelled as e:
             result.update(status='CANCELLED',task_outcome='EXTERNAL_CANCELLED',stop_reason='EXTERNAL_CANCEL',error=str(e))
-            try:self.interrupt_active_turn(reason='EXTERNAL_CANCEL')
+            result.update(execution.gap_stop_outcome(self.execution))
+            try:self.interrupt_active_turn(reason=result['stop_reason'])
             except Exception as error:result['interrupt_error']=str(error)
         except execution.CaseDeadlineExceeded as e:
             case_deadline=e;self.budget_exhausted=True

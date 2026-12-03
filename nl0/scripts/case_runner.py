@@ -347,7 +347,8 @@ def execute(job, root=None):
                         result=b2lean.finish(selected_workflow,root/'b2lean',
                             context=ir_context(job),intermediate=result)
         except execution.Cancelled as error:
-            result={'status':'CANCELLED','task_outcome':'EXTERNAL_CANCELLED','error':str(error)}
+            result={'status':'CANCELLED','task_outcome':'EXTERNAL_CANCELLED','error':str(error),
+                    **execution.gap_stop_outcome(recorder)}
             if (root/'pending-delivery.json').is_file():
                 result['delivery_pending']=bind(root/'pending-delivery.json')
         except execution.CaseDeadlineExceeded as error:

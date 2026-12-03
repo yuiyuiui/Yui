@@ -93,6 +93,9 @@ def parsers(commands):
     p=commands.add_parser('basis-decision',help='Choose an exact retained class-4 basis action')
     p.add_argument('run',type=Path);p.add_argument('--incident',required=True)
     p.add_argument('--action',choices=['stop','continue','accept-conditional'],required=True)
+    p=commands.add_parser('gap-decision',help='Clarify or stop a live pre-freeze author GAP report')
+    p.add_argument('run',type=Path);p.add_argument('--incident',required=True)
+    p.add_argument('--action',choices=['continue','stop'],required=True);p.add_argument('--clarification',type=Path)
 
 
 def model_overrides(args):
@@ -214,6 +217,9 @@ def dispatch(args):
     if args.command in {'final-decision','basis-decision'}:
         import fault_control
         return fault_control.final_decision(args.run,args.incident,args.action)
+    if args.command=='gap-decision':
+        from gap_exchange import decide
+        return decide(args.run,args.incident,args.action,args.clarification)
     if args.command in {'errors','resume-error'}:
         import fault_control
         if args.command=='errors':return {'status':'ERROR_CHECKPOINTS','errors':fault_control.pending(args.run)}

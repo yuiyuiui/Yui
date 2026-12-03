@@ -13,6 +13,7 @@ import time
 import project_config
 from runtime_config import CORE
 from acceptance import AcceptanceContract
+from fault_control import GapWaitDeadline
 import own_state
 import artifact_protocol
 from payload_protocols import obstacle_schema
@@ -82,7 +83,12 @@ class ArtifactStage(pilot.Stage):
                 'unsupported mathematical implication with concrete mathematical grounds.')
         if kind not in {'json', 'nl0'}:
             raise ValueError('Unknown artifact contract')
-        from frozen_graph import BASIS, DIRECT, LOCAL, AuthorContract
+        from frozen_graph import BASIS, DIRECT, LOCAL, REFINEMENT_BASE, AuthorContract
+        from fault_control import run_root
+        owner=run_root(self.logs)/'job.json'
+        self.material_requests=(phase in {BASIS,DIRECT,LOCAL,'basis-authoring'} and owner.is_file()
+                                and json.loads(owner.read_text()).get('workflow_protocol')=='yui-workflow-1')
+        self.gap_wait=self.material_requests and REFINEMENT_BASE not in self.task_inputs
         self.author_closing = kind == 'nl0' and phase not in {BASIS, DIRECT}
         if kind == 'nl0':
             if validator is not None or not self.task_inputs:
@@ -175,10 +181,14 @@ class ArtifactStage(pilot.Stage):
                 {'path': {'type': 'string'}, 'start': {'type': 'integer'}, 'end': {'type': 'integer'},
                  'column':{'type':'integer'}}, ['path', 'start', 'end']))
         obstacle=obstacle_schema(kind)
+        if self.gap_wait:
+            from gap_exchange import SOURCE_CHAIN
+            obstacle['properties']['source_chain']=SOURCE_CHAIN
+        self.obstacle_schema=obstacle
         self.tools += [pilot.json_tool('check_artifact', 'Check a JSON artifact against the explicit stage contract; this is not automatic mathematical certification.', 'artifact_json'),
                        pilot.json_tool('submit_artifact', 'Submit a JSON artifact after its stage checks.', 'artifact_json'),
                        pilot.carrier.tool('report_obstacle',
-                           'Report an actual obstacle using these five direct fields. Countercheck the alleged implication against the complete definitions, quantifiers and inequality directions; a feasible example alone does not determine an extremum. A fact not yet proved or registered in the current draft is an obligation to complete, not by itself a gap. For a mathematical stop, identify the concrete implication and actual mathematical difficulty encountered during normal checking/completion, not merely unfilled inventory or exposition. No fixed time/attempt count or counterexample is required. SUBSTANTIVE_GAP/SUSPECTED_GAP stop for an actual supported mathematical obstruction; INPUT_CONFLICT stops for incompatible inputs. Use MISSING_SOURCE_STATEMENT for genuinely missing readable material when no complete statement can be obtained. For SOURCE_UNAVAILABLE due to a Lean dependency, include the current check_imported_lean reply receipt. Ordinary unfinished work is not an obstacle report. No mathematical acceptance is generated.',
+                           'Report an actual obstacle using these five direct fields. Countercheck the alleged implication against the complete definitions, quantifiers and inequality directions; a feasible example alone does not determine an extremum. A fact not yet proved or registered in the current draft is an obligation to complete, not by itself a gap. For a mathematical gap, identify the concrete implication and actual mathematical difficulty encountered during normal checking/completion, not merely unfilled inventory or exposition. No fixed time/attempt count or counterexample is required. SUBSTANTIVE_GAP/SUSPECTED_GAP report an actual located mathematical obstruction; INPUT_CONFLICT stops for incompatible inputs. Use MISSING_SOURCE_STATEMENT for genuinely missing readable material when no complete statement can be obtained. For SOURCE_UNAVAILABLE due to a Lean dependency, include the current check_imported_lean reply receipt. Ordinary unfinished work is not an obstacle report. No mathematical acceptance is generated.',
                            obstacle['properties'],obstacle['required'])]
         if kind=='nl0':
             for tool in self.tools:
@@ -188,6 +198,12 @@ class ArtifactStage(pilot.Stage):
                         'NL0, source registration and JSON bookkeeping are not reports: continue an actual '
                         'lookup or draft edit. TASK_INCOMPLETE is unavailable for NL0 authoring. '
                         'Difficulty or a long run is not evidence of a mathematical gap.')
+        if self.gap_wait:
+            guidance=('For SUSPECTED_GAP and SUBSTANTIVE_GAP include source_chain with the frozen original line range, '
+                'operations in the source order, the actual consumer and the exact step still unsupported in that order. '
+                'Save available drafts first. The live call waits for the operator. Continue this assignment if it returns a clarification.')
+            next(tool for tool in self.tools if tool['name']=='report_obstacle')['description'] += ' '+guidance
+            self.input_prompt += '\n'+guidance
         if phase=='nl0-local-authoring':
             import graph_repair
             schema=graph_repair.batch_schema()
@@ -280,10 +296,6 @@ class ArtifactStage(pilot.Stage):
                 'Only reading a checked local proof candidate records a same-author closing inspection.',
                 {'candidate':{'type':'integer'},'inference':{'type':'string'}},required))
         self.supplied_materials={}
-        from fault_control import run_root
-        owner=run_root(self.logs)/'job.json'
-        self.material_requests=(phase in {BASIS,DIRECT,LOCAL,'basis-authoring'} and owner.is_file()
-                                and json.loads(owner.read_text()).get('workflow_protocol')=='yui-workflow-1')
         if self.material_requests:
             self.tools.append(pilot.carrier.tool('read_supplied_material','Read a bound operator attachment by incident and line range.',
                 {'incident':artifact_protocol.STRING,'start':{'type':'integer'},'end':{'type':'integer'},'column':{'type':'integer'}},
@@ -604,7 +616,7 @@ class ArtifactStage(pilot.Stage):
                 result={'accepted':True,'stage_complete':True,'status':basis_defect.STATUS}
             elif name == 'report_obstacle':
                 value = deepcopy(args)
-                shape=obstacle_schema(self.artifact_kind)
+                shape=self.obstacle_schema
                 required=set(shape['required']);allowed=set(shape['properties'])
                 if not isinstance(value,dict) or required-set(value) or set(value)-allowed:
                     raise ValueError('OBSTACLE_FIELDS: required direct fields='+repr(sorted(required))+
@@ -636,6 +648,9 @@ class ArtifactStage(pilot.Stage):
                 elif self.material_requests and value['status']=='MISSING_SOURCE_STATEMENT':
                     import material_exchange
                     result = material_exchange.request(self,value['location']+' — '+value['explanation'])
+                elif self.gap_wait and value['status'] in {'SUSPECTED_GAP','SUBSTANTIVE_GAP'}:
+                    import gap_exchange
+                    result = gap_exchange.request(self,value)
                 else:
                     self.accepted = value
                     result = {'accepted':True,'stage_complete':True,'mathematical_acceptance':False,'outcome':value['status']}
@@ -760,7 +775,7 @@ class ArtifactStage(pilot.Stage):
                         result.update(accepted=False,stage_complete=False,feedback_kind='candidate_rejected',
                                       error=feedback['error'])
                 if result['stage_complete']:self.accepted = value
-        except (pilot.execution.CaseDeadlineExceeded, pilot.execution.Cancelled):raise
+        except (pilot.execution.CaseDeadlineExceeded, pilot.execution.Cancelled, GapWaitDeadline):raise
         except (ValueError, KeyError, TypeError, IndexError, PermissionError) as e:
             if isinstance(e, PermissionError) and e.errno is not None:
                 self.record_tool_fault(name,args,e,started)

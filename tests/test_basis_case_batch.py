@@ -1,5 +1,6 @@
 """Actual case children, native loopback clients and real Lean, with scripted judgments only."""
 import harness_support
+import json
 from pathlib import Path
 import subprocess
 import sys
@@ -251,15 +252,61 @@ class BasisCaseBatchTests(unittest.TestCase):
                 self.assertEqual(result['closure']['remaining_premises'],['E014','H001'] if residual else ['H001'])
                 b2lean.validate_receipt(root/'b2lean')
 
-    def test_first_pass_and_genuine_mathematical_obstacles_do_not_request_new_graphs(self):
-        for mode,expected in [('first-pass-edge','NL0_GRAPH_REVISION_REQUIRED'),('local-gap','SUBSTANTIVE_GAP')]:
-            with self.subTest(mode=mode),tempfile.TemporaryDirectory() as raw:
-                [(root,result)]=self.batch(Path(raw),[mode])
-                self.assertEqual(result['retained_error']['status'],expected)
-                self.assertEqual(ir.load(root/'logs/controller-errors/error-state.json')['fault']['category'],'workflow_blocked')
-                self.assertFalse((root/'global-graphs/0002').exists())
-                self.assertFalse((root/'audit-a').exists())
-                self.assertFalse((root/'nl0-to-lean').exists())
+    def test_first_pass_does_not_request_new_graphs(self):
+        with tempfile.TemporaryDirectory() as raw:
+            [(root,result)]=self.batch(Path(raw),['first-pass-edge'])
+            self.assertEqual(result['retained_error']['status'],'NL0_GRAPH_REVISION_REQUIRED')
+            self.assertEqual(ir.load(root/'logs/controller-errors/error-state.json')['fault']['category'],'workflow_blocked')
+            self.assertFalse((root/'global-graphs/0002').exists())
+            self.assertFalse((root/'audit-a').exists())
+            self.assertFalse((root/'nl0-to-lean').exists())
+
+    def test_clarified_basis_gap_finishes_in_same_turn_and_runs_independent_audit(self):
+        import delivery
+        from controller_common import bind, verify_bindings
+        with tempfile.TemporaryDirectory() as raw:
+            [(root,result)]=self.batch(Path(raw),['gap-continue'])
+            self.assertEqual(result['status'],'WORKFLOW-PASSED',result)
+            stage=root/'2basis/0001/stage'
+            [receipt]=list((stage/'gap-decision/error-incidents').glob('*.json'))
+            event=ir.load(receipt)
+            self.assertEqual(event['error']['report']['status'],'SUSPECTED_GAP')
+            self.assertEqual(event['checkpoint']['drafts'],[bind(root/'2basis/0001/candidates/0001/basis.json')])
+            verify_bindings([event['control']['clarification']])
+            tools=list(map(json.loads,(stage/'tools.jsonl').read_text().splitlines()))
+            gap=next(row['result'] for row in tools if row['tool']=='report_obstacle')
+            self.assertFalse(gap['stage_complete']);self.assertFalse(gap['mathematical_acceptance'])
+            self.assertEqual(gap['decision_receipt'],bind(receipt))
+            events=[row['params'] for row in map(json.loads,(stage/'events.jsonl').read_text().splitlines())
+                    if row.get('method')=='item/tool/call']
+            submitted=next(row for row in events if row['tool']=='submit_draft')
+            self.assertEqual(submitted['turnId'],event['checkpoint']['native_call']['turn_id'])
+            self.assertEqual(submitted['threadId'],event['checkpoint']['native_call']['thread_id'])
+            self.assertTrue((root/'delivery/nl0/audit-a.json').is_file())
+            self.assertEqual(delivery.verify(root/'delivery')['scope'],'UNCONDITIONAL_LEAN')
+
+    def test_substantive_local_gap_requires_source_chain_and_stops_with_receipt(self):
+        from controller_common import bind, verify_bindings
+        with tempfile.TemporaryDirectory() as raw:
+            [(root,result)]=self.batch(Path(raw),['local-gap'])
+            self.assertEqual(result['status'],'CANCELLED')
+            self.assertEqual(result['task_outcome'],'USER_STOPPED_ON_GAP_REPORT')
+            self.assertEqual(result['stop_reason'],result['task_outcome'])
+            stage=root/'nl0/local/stage'
+            [receipt]=list((stage/'gap-decision/error-incidents').glob('*.json'))
+            self.assertEqual(result['gap_decision'],bind(receipt))
+            self.assertEqual(ir.load(stage/'result.json')['gap_decision'],result['gap_decision'])
+            event=ir.load(receipt)
+            self.assertEqual(event['state'],'USER_DECIDED')
+            self.assertEqual(event['control']['action'],'stop')
+            self.assertEqual(event['error']['report']['status'],'SUBSTANTIVE_GAP')
+            self.assertTrue(event['checkpoint']['drafts'])
+            verify_bindings(event['checkpoint']['drafts'])
+            tools=[row['result'] for row in map(json.loads,(stage/'tools.jsonl').read_text().splitlines())
+                   if row['tool']=='report_obstacle']
+            self.assertIn('source_chain',tools[0]['error'])
+            for path in (stage/'accepted.json', root/'global-graphs/0002', root/'audit-a', root/'nl0-to-lean', root/'.execution-owner.lock'):
+                self.assertFalse(path.exists(),path)
 
     def test_an_approved_but_unused_residual_requires_a_checked_closed_export(self):
         import b2lean

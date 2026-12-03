@@ -25,6 +25,13 @@ class Cancelled(Exception):
     """An explicit external stop, never a model deadline or mathematical gap."""
 
 
+def gap_stop_outcome(recorder):
+    receipt = recorder.state.get('gap_stop') if recorder is not None else None
+    if receipt is None:return {}
+    return {'task_outcome':'USER_STOPPED_ON_GAP_REPORT','stop_reason':'USER_STOPPED_ON_GAP_REPORT',
+            'gap_decision':receipt}
+
+
 class ProcessIdentityUnconfirmed(RuntimeError):
     """A launched child has no fresh, complete OS start identity yet."""
     fault_code='PROCESS_IDENTITY_UNCONFIRMED'

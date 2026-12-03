@@ -30,6 +30,10 @@ BLOCKERS = {'SUBSTANTIVE_GAP','SUSPECTED_GAP','SOURCE_UNAVAILABLE','MISSING_SOUR
 SECRET = re.compile(r'(Bearer\s+)[^\s\"\']+|\bsk-[A-Za-z0-9_-]+|\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+', re.I)
 
 
+class GapWaitDeadline(TimeoutError):
+    """The author stage expires without consuming an operator decision."""
+
+
 def redact(value):
     if isinstance(value, dict):
         return {k: '[REDACTED]' if any(w in re.sub('[^a-z0-9]','',k.lower()) for w in
@@ -133,13 +137,14 @@ class Gate:
                 self.persist()
             raise execution.Cancelled('Explicit user cancellation while retaining an error checkpoint')
 
-    def persist(self):
+    def persist(self, *, required=False):
         try:
             execution.atomic(self.path, self.state)
             execution.atomic(self.logs/'error-incidents'/(self.state['incident']+'.json'), self.state)
         except OSError as error:
             self.state['persistence_error'] = type(error).__name__+': '+str(error)
             # A full disk is itself a reason to retain the process, never to exit.
+            if required:raise
 
     def owner(self):
         path = self.root/'owner-context.json'
@@ -196,7 +201,7 @@ class Gate:
         self.persist()
 
     def pause(self, error, *, retries=0, resumable=True, checkpoint=None, decisions=(), operation=None,
-              wait_for_control=True):
+              wait_for_control=True, stage_deadline=None):
         """Save an incident and wait only when the caller needs a live control path."""
         if not wait_for_control and (resumable or decisions or operation is not None):
             raise ValueError('A live control path requires a waiting owner')
@@ -218,13 +223,15 @@ class Gate:
         if not wait_for_control:self.state['wait_for_control']=False
         if self.stage=='source-material':
             self.state['resume_command']=[sys.executable,'-B',str(entry),'supply-material',str(self.root),'--incident',incident,'--file','<attached-file>']
+        gap = self.stage=='gap-decision' and tuple(decisions)==('continue','stop')
         if decisions:
             basis_choices=set(decisions)=={'stop','continue','accept-conditional'} and self.stage=='basis-decision'
-            if resumable or not (basis_choices or set(decisions)=={'deliver-actual','recheck','reset-translation'}):
-                raise ValueError('Only explicit B-final or basis user decisions are supported')
-            command='basis-decision' if basis_choices else 'final-decision'
+            if resumable or not (gap or basis_choices or set(decisions)=={'deliver-actual','recheck','reset-translation'}):
+                raise ValueError('Only explicit B-final, class-4 basis or GAP user decisions are supported')
+            command=self.stage if gap or basis_choices else 'final-decision'
             self.state['decisions']={action:[sys.executable,'-B',str(entry),command,str(self.root),
                 '--incident',incident,'--action',action] for action in decisions}
+            if gap:self.state['decisions']['continue']+=['--clarification','<NOTE.md>']
             self.state['resume_command']=[sys.executable,'-B',str(entry),'errors',str(self.root)]
         self.notification_attempts = 0
         if operation is not None:operation.bind(self)
@@ -237,24 +244,50 @@ class Gate:
             return self.state
         outbox_due = time.monotonic()+60
         seen_controls=set()
-        while True:
+        def check_wait():
             self.check_cancel()
+            try:
+                if (gap or self.stage in {'basis-decision','source-material','lean-dependency'}) and self.recorder is not None:
+                    self.recorder.check()
+                if stage_deadline is not None and time.monotonic() >= stage_deadline:
+                    raise GapWaitDeadline('The author stage budget is exhausted while waiting for a GAP decision')
+            except TimeoutError:
+                self.state.update(state='EXPIRED',expired_at_utc=execution.now())
+                self.persist()
+                raise
+
+        while True:
+            check_wait()
             if operation is not None and operation.tick(self):return self.state
-            if self.stage in {'basis-decision','source-material','lean-dependency'} and self.recorder is not None:
-                try:self.recorder.check()
-                except execution.CaseDeadlineExceeded:
-                    self.state.update(state='EXPIRED',expired_at_utc=execution.now())
-                    self.persist()
-                    raise
             control = self.logs/'error-control'/(incident+'.json')
             try:request = json.loads(control.read_text()) if control.is_file() else {}
             except (OSError, ValueError):request = {}
+            if gap and (control.exists() or control.is_symlink()):
+                from gap_exchange import read_decision, verify_incident
+                key=json.dumps(request,sort_keys=True)
+                if key in seen_controls:
+                    self.wait(1);continue
+                try:
+                    if control.resolve()!=control:raise ValueError('Decision control escaped its incident')
+                    verify_incident(self.state)
+                    self.clarification=read_decision(self.state,request)
+                except (OSError,ValueError,KeyError,TypeError,subprocess.SubprocessError) as error:
+                    seen_controls.add(key)
+                    message=redact(str(error))
+                    if self.state.get('decision_rejected') != message:
+                        self.state['decision_rejected']=message;self.persist()
+                    request={}
+                else:
+                    check_wait()
             if request.get('incident')==incident and request.get('action') in decisions:
-                validate_context(self.root,self.job_binding,self.requires_job)
+                if not gap:validate_context(self.root,self.job_binding,self.requires_job)
                 if self.stage=='basis-decision':
                     verify_basis_choice(self.state['checkpoint'])
+                previous=self.state.copy()
                 self.state.update(state='USER_DECIDED',control=request,decided_at_utc=execution.now())
-                self.persist()
+                try:self.persist(required=gap)
+                except OSError:
+                    self.state=previous;self.persist();self.wait(1);continue
                 if self.recorder is not None and self.task:
                     self.recorder.task(self.task,state='RUNNING',activity='USER_DECIDED')
                     self.recorder.flush(force=True)
@@ -302,17 +335,23 @@ def gate_for(stage):
     return gate
 
 
-def pending(root):
+def incident_records(root, *, archived=None):
     """Read only error metadata; never traverse runtime snapshots or arguments."""
     rows=[]
     for directory, children, files in os.walk(Path(root).resolve()):
         children[:] = [n for n in children if n not in {'runtime','harness-snapshot','.git'}]
-        if 'error-state.json' not in files:continue
-        path=Path(directory)/'error-state.json'
+        name=archived+'.json' if archived else 'error-state.json'
+        if name not in files or (archived and Path(directory).name!='error-incidents'):continue
+        path=Path(directory)/name
+        if archived and path.is_symlink():continue
         try:value=json.loads(path.read_text())
         except (OSError, ValueError):continue
-        if value.get('state')=='PAUSED_ERROR':rows.append({**value, 'path':str(path)})
+        if isinstance(value,dict):rows.append({**value, 'path':str(path)})
     return rows
+
+
+def pending(root):
+    return [row for row in incident_records(root) if row.get('state')=='PAUSED_ERROR']
 
 
 def resume(root, incident):
@@ -324,6 +363,8 @@ def resume(root, incident):
         raise ValueError('Error checkpoint escapes its explicitly selected run')
     if row.get('stage')=='source-material':
         raise ValueError('Use supply-material with the received attachment for this incident')
+    if row.get('stage')=='gap-decision':
+        raise ValueError('Use gap-decision on this live GAP report')
     if not row.get('resumable'):
         if case_deadline_error(row.get('error')):
             raise ValueError('The whole-case budget is exhausted; ordinary resume cannot extend it')
@@ -341,7 +382,7 @@ def final_decision(root,incident,action):
     root=Path(root).resolve();matches=[r for r in pending(root) if r['incident']==incident]
     if len(matches)!=1:raise ValueError('Select exactly one current B-final incident')
     row=matches[0]
-    if action not in row.get('decisions',{}) or Path(row['root']).resolve()!=root:
+    if row.get('stage')=='gap-decision' or action not in row.get('decisions',{}) or Path(row['root']).resolve()!=root:
         raise ValueError('This checkpoint does not authorize that final decision')
     logs=Path(row['logs']).resolve()
     if not logs.is_relative_to(root) or not execution.same_process(row.get('owner_process',{})):
@@ -350,8 +391,13 @@ def final_decision(root,incident,action):
     if row.get('stage')=='basis-decision':
         verify_basis_choice(row['checkpoint'])
     path=logs/'error-control'/(incident+'.json')
-    path.parent.mkdir(parents=True,exist_ok=True)
     request={'incident':incident,'action':action,'requested_at_utc':execution.now(),'id':uuid.uuid4().hex}
+    publish_decision(path, request)
+    return {'status':'USER_DECISION_REQUESTED','incident':incident,'action':action,'root':str(root)}
+
+
+def publish_decision(path, request):
+    path.parent.mkdir(parents=True,exist_ok=True)
     temporary=path.with_name('.decision-'+request['id']+'.tmp')
     try:
         temporary.write_text(json.dumps(request)+'\n')
@@ -360,7 +406,6 @@ def final_decision(root,incident,action):
         except FileExistsError as error:
             raise ValueError('A decision was already requested for this incident') from error
     finally:temporary.unlink(missing_ok=True)
-    return {'status':'USER_DECISION_REQUESTED','incident':incident,'action':action,'root':str(root)}
 
 
 def cancel_paused(root):
