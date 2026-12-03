@@ -7,6 +7,7 @@ No API keys, bearer tokens, or authorization headers are written into logs.
 """
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
@@ -24,6 +25,7 @@ from pilot_common import transport_sandbox_profile
 from runtime_config import model_profile
 import remote_retry
 from execution_state import CaseDeadlineExceeded, Cancelled
+from source_staging import PDF_PAGE_TOOL
 
 _recovery_spec = spec_from_file_location('yui_native_recovery',
     Path(__file__).resolve().parents[2]/'workflow/blocks/native_recovery.py')
@@ -228,10 +230,21 @@ class NativeCarrier:
                             'threadId':self.thread_id,'turnId':self.active_turn_id})
                 response = {'id': msg['id'], 'result': {'success': 'error' not in result,
                     'contentItems': [{'type': 'inputText', 'text': delivered}]}}
+                pdf_delivery = None
+                if params['tool']==PDF_PAGE_TOOL and getattr(self,'pending_pdf_image',None):
+                    page, image = self.pending_pdf_image
+                    if result.get('reused') is False and page==(result.get('pdf_sha256'),result.get('pdf_page')):
+                        response['result']['contentItems'].append({'type':'inputImage',
+                            'imageUrl':'data:image/png;base64,'+base64.b64encode(image).decode('ascii')})
+                        pdf_delivery = {key:result[key] for key in ('pdf_sha256','pdf_page','image_sha256')}
                 self.proc.stdin.write(json.dumps(response, ensure_ascii=False) + '\n'); self.proc.stdin.flush()
+                if pdf_delivery:
+                    self.pdf_page_receipts[page] = result
+                    self.pending_pdf_image = None
                 delivered_at=now()
                 append(self.logs/'request-lifecycle.jsonl',{'event':'TOOL_RESULT_DELIVERED',
                     'call_id':params['callId'],'tool':params['tool'],'at_utc':delivered_at,
+                    **({'pdf_image':pdf_delivery} if pdf_delivery else {}),
                     'delivery_boundary':'actual tool response flushed to native carrier stdin'})
                 if execution:
                     execution.task(self.execution_task,last_tool_result_at_utc=delivered_at,

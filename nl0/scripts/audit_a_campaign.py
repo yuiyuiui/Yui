@@ -518,6 +518,7 @@ def run(out, timeout=None, budget=None, *, audit_budget=None, only=None, session
             inputs=directory/'inputs.json',
             library=(job['library'] and not plan.get('foundation_only')) or review_role=='lean-global-reviewer',timeout=timeout,
             budget=budget if job['library'] else audit_budget,
+            source_pdf_root=Path(plan['case']) if job['library'] else None,
             validator=contract)
         if sessions:
             with sessions.use(review_role or ('audit-a-global' if job['library'] else 'audit-a:'+job['id'])):

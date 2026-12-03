@@ -1,11 +1,16 @@
 """External-source staging/coverage controls using an explicitly synthetic text."""
 import harness_support
 
+import base64
+import hashlib
+import io
+import json
 from pathlib import Path
 import shutil
 import tempfile
+import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import audit_a_campaign as a
 
@@ -98,6 +103,105 @@ class ExternalCampaignTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'no usable readback'):a.validate_review(value,self.out/'global',True)
         for key in ['result_location','statement_fidelity','context_completeness']:source['citation_checks'][key]=self.row()
         a.validate_review(value,self.out/'global',True)
+
+    @unittest.skipUnless(shutil.which('pdftoppm'), 'PDF page rendering requires Poppler')
+    def test_single_pdf_page_validates_the_file_page_and_frozen_bytes(self):
+        from setup_checks import source_readers
+        from source_staging import render_pdf_page
+
+        source_readers(self.case)
+        pdf = self.case/'source-reader.pdf'
+        reference = {'path':pdf.name, 'sha256':a.bind(pdf)['sha256']}
+        self.assertTrue(render_pdf_page(self.case, reference, 1).startswith(b'\x89PNG\r\n\x1a\n'))
+        for page in (0, True, 2, 2**31):
+            with self.subTest(page=page), self.assertRaisesRegex(ValueError, 'PDF file page'):
+                render_pdf_page(self.case, reference, page)
+        shutil.copyfile(pdf, self.root/'outside.pdf')
+        (self.case/'outside.pdf').symlink_to(self.root/'outside.pdf')
+        with self.assertRaisesRegex(ValueError, 'escapes'):
+            render_pdf_page(self.case, {**reference, 'path':'outside.pdf'}, 1)
+        pdf.write_bytes(pdf.read_bytes()+b'\n')
+        with self.assertRaisesRegex(ValueError, 'bytes changed'):
+            render_pdf_page(self.case, reference, 1)
+
+    @unittest.skipUnless(shutil.which('pdftoppm'), 'PDF page rendering requires Poppler')
+    def test_source_review_sends_one_bound_image_and_reuses_its_receipt(self):
+        from frozen_graph import shape
+        from setup_checks import source_readers
+        from source_staging import PDF_PAGE_TOOL, render_pdf_page
+
+        source_readers(self.case)
+        pdf = self.case/'source-reader.pdf'
+        secondary = self.case/'secondary.pdf'
+        secondary.write_bytes(pdf.read_bytes()+b'\n')
+        primary = {'path':pdf.name, 'sha256':a.bind(pdf)['sha256']}
+        supplemental = {'path':secondary.name, 'sha256':a.bind(secondary)['sha256']}
+        graph = a.nl0.load(self.case/'nl0.json')
+        external = next(row for row in graph['propositions'] if row['id']=='E001')
+        source = external['source']
+        source['evidence'].extend([primary, supplemental])
+        source['primary_evidence'].append(primary)
+        graph['propositions'].append({**external, 'id':'E002'})
+        graph['inferences'][0]['inputs'].append('E002')
+        a.write(self.case/'nl0.json',{**graph, **shape(graph)})
+        out = self.root/'page-review'
+        plan = a.prepare(self.case,self.root,out,foundation_only=True)
+        selection = out/'global/review-selection.json'
+        selected = a.nl0.load(selection)
+        selected['required_scopes'].remove('source:E002')
+        plan['jobs'][0]['required_scopes'] = selected['required_scopes']
+        a.write(selection,selected)
+        a.write(out/'campaign.json',plan)
+        a.manifest(selection.parent)
+
+        def review(stage):
+            self.assertIn(PDF_PAGE_TOOL, stage.tool_names)
+            page_tool = next(tool for tool in stage.tools if tool['name']==PDF_PAGE_TOOL)
+            self.assertIn('image(line)', page_tool['description'])
+            self.assertIn('only for a needed page or displayed formula', stage.prompt())
+            stage.thread_id = 'source-review'
+            stage.active_turn_id = 'turn'
+            stage.proc = Mock(stdin=io.StringIO())
+            args = {'source_id':'E001', 'pdf_sha256':primary['sha256'], 'pdf_page':1}
+            calls = [('supplemental', {**args, 'pdf_sha256':supplemental['sha256']}),
+                     ('unassigned', {**args, 'source_id':'E002'}),
+                     ('first', args), ('second', args), ('first', args)]
+            try:
+                for number, (call, arguments) in enumerate(calls, 1):
+                    stage.inbox.put({'id':number, 'method':'item/tool/call', 'params':{
+                        'tool':PDF_PAGE_TOOL, 'callId':call, 'threadId':stage.thread_id,
+                        'turnId':stage.active_turn_id, 'arguments':arguments}})
+                stage.inbox.put({'method':'turn/completed', 'params':{
+                    'threadId':stage.thread_id, 'turn':{'id':stage.active_turn_id, 'status':'completed'}}})
+                with patch('clean_stage.render_pdf_page', wraps=render_pdf_page) as render:
+                    stage.receive_until(lambda msg:msg.get('method')=='turn/completed', time.monotonic()+5)
+                    self.assertEqual(render.call_count, 1)
+                denied, unassigned, first, repeated, replay = [json.loads(line)['result']
+                    for line in stage.proc.stdin.getvalue().splitlines()]
+                self.assertFalse(denied['success'] or unassigned['success'])
+                self.assertEqual([len(row['contentItems']) for row in (denied, unassigned, first, repeated, replay)],
+                                 [1, 1, 2, 1, 1])
+                receipt = json.loads(first['contentItems'][0]['text'])
+                self.assertEqual(json.loads(repeated['contentItems'][0]['text']), {**receipt, 'reused':True})
+                self.assertEqual(replay['contentItems'][0], first['contentItems'][0])
+                image = first['contentItems'][1]
+                self.assertEqual(image['type'], 'inputImage')
+                self.assertTrue(image['imageUrl'].startswith('data:image/png;base64,'))
+                png = base64.b64decode(image['imageUrl'].split(',',1)[1], validate=True)
+                binding = {'pdf_sha256':primary['sha256'], 'pdf_page':1, 'image_sha256':hashlib.sha256(png).hexdigest()}
+                self.assertEqual(receipt, {**binding, 'reused':False})
+                events = [json.loads(line) for line in (stage.logs/'request-lifecycle.jsonl').read_text().splitlines()]
+                self.assertEqual([row['pdf_image'] for row in events if 'pdf_image' in row], [binding])
+                self.assertEqual(stage.recovery_calls['first']['result_sha256'],
+                                 hashlib.sha256(first['contentItems'][0]['text'].encode()).hexdigest())
+                self.assertIsNone(stage.accepted)
+                return {'status':'TESTED'}, None
+            finally:
+                stage.proc = None
+                stage.release_resources('USER_CANCELLED')
+
+        with patch.object(a.ArtifactStage,'execute',review):
+            a.run(out,only='global')
 
 
 if __name__=='__main__':unittest.main()

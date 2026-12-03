@@ -8,6 +8,34 @@ import shutil
 import subprocess
 
 
+PDF_PAGE_TOOL = 'read_source_pdf_page'
+
+
+def render_pdf_page(case, reference, page, *, timeout=15):
+    """Render one one-based PDF file page from the same bytes we verified."""
+    if type(page) is not int or not 1 <= page < 2**31:
+        raise ValueError('Use a positive PDF file page number within the renderer range')
+    case = Path(case).resolve()
+    path = (case/reference['path']).resolve()
+    if not path.is_relative_to(case) or not path.is_file():
+        raise ValueError('Bound PDF escapes or is absent from the case')
+    data = path.read_bytes()
+    if not data.startswith(b'%PDF-') or hashlib.sha256(data).hexdigest() != reference['sha256']:
+        raise ValueError('Bound PDF is invalid or its bytes changed')
+    converter = shutil.which('pdftoppm')
+    if not converter:
+        raise ValueError('PDF page rendering requires pdftoppm')
+    try:
+        result = subprocess.run([converter, '-f', str(page), '-l', str(page), '-scale-to', '1750',
+                                 '-png', '-singlefile', '-'], input=data, capture_output=True, timeout=timeout)
+    except subprocess.TimeoutExpired as error:
+        raise ValueError('PDF page rendering exceeded its time limit') from error
+    png = result.stdout
+    if result.returncode or not png.startswith(b'\x89PNG\r\n\x1a\n') or len(png) > 2*1024*1024:
+        raise ValueError(f'Cannot render PDF file page {page}: '+result.stderr[-500:].decode(errors='replace').strip())
+    return png
+
+
 def stage_external(case, proposition, destination):
     """No network/browser access. Binary access failures remain visible, not PASS."""
     case=Path(case).resolve();destination=Path(destination)

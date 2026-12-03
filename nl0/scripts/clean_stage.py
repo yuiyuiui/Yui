@@ -17,6 +17,7 @@ import own_state
 import artifact_protocol
 from payload_protocols import obstacle_schema
 from read_views import read_page, read_json, read_batch
+from source_staging import PDF_PAGE_TOOL, render_pdf_page
 sys.path.insert(0, str(CORE / 'nl02lean/scripts'))
 import model_pilot as pilot
 
@@ -31,7 +32,7 @@ class CandidateRejection(ValueError):
 
 class ArtifactStage(pilot.Stage):
     def __init__(self, logs, prompt, *, phase, arm='yui', timeout=None, validator=None, budget=None, library=True, inputs=None,
-                 kind='json', case_id=None, check_handoff=None, require_refinement=True):
+                 kind='json', case_id=None, check_handoff=None, require_refinement=True, source_pdf_root=None):
         logs=Path(logs).resolve()
         local_review=(phase in {'audit-a-packet-replay','nl0-local-repair'} and budget is not None and budget.role=='audit_r')
         local_diagnosis=phase=='interface-proof-diagnosis' and budget is not None and budget.role=='proof'
@@ -151,6 +152,24 @@ class ArtifactStage(pilot.Stage):
                 'Every serialized result is at most 32 KiB. Follow has_more and the returned continuation coordinates; no arbitrary local files are accessible.',
                 {'id': {'type':'string'}, 'start':{'type':'integer'}, 'end':{'type':'integer'},
                  'column':{'type':'integer'},'pointer':{'type':'string'},'offset':{'type':'integer'},'limit':{'type':'integer'}}, ['id']))
+        if source_pdf_root is not None:
+            assigned = set(json.loads(self.task_inputs.get('review-selection.json', '{}')).get('required_scopes', []))
+            graph = json.loads(self.task_inputs.get('nl0.json', '{}'))
+            self.source_pdf_root = source_pdf_root
+            self.source_pdfs = {(row['id'], ref['sha256']): ref for row in graph.get('propositions', [])
+                                if row['kind']=='external' and 'source:'+row['id'] in assigned
+                                for ref in row['source']['primary_evidence'] if Path(ref['path']).suffix.lower()=='.pdf'}
+            self.pdf_page_receipts, self.pending_pdf_image = {}, None
+            self.tools.append(pilot.carrier.tool(PDF_PAGE_TOOL,
+                'View one page of an assigned primary PDF when its text misses a page or formula. Use the SHA-256 in '
+                'external-source-evidence.json and the one-based PDF file page, which may differ from the printed page. '
+                'In Code Mode, split a combined response string into lines and use image(line) on the line starting '
+                'with `data:image/png;base64,`. The other line is the JSON receipt. '
+                'Repeated reads return the existing receipt. The image supplies evidence for your own review.',
+                {'source_id':artifact_protocol.STRING, 'pdf_sha256':artifact_protocol.STRING,
+                 'pdf_page':{'type':'integer','minimum':1,'maximum':2**31-1}}, ['source_id','pdf_sha256','pdf_page']))
+            if self.source_pdfs:
+                self.input_prompt += '\nUse read_source_pdf_page only for a needed page or displayed formula missing from the staged text.'
         if arm == 'yui':
             self.tools.append(pilot.carrier.tool('read_yui', 'Read declared Yui rules/templates; no tests, historical runs or personal files.',
                 {'path': {'type': 'string'}, 'start': {'type': 'integer'}, 'end': {'type': 'integer'},
@@ -677,6 +696,21 @@ class ArtifactStage(pilot.Stage):
                     open_issues=args['open_issues'],resolutions=args.get('resolutions',[]))
             elif name == 'read_task_inputs':
                 result=read_batch(self.task_inputs,args['requests'],cache=self.task_json_inputs)
+            elif name == PDF_PAGE_TOOL:
+                page, sha = args['pdf_page'], args['pdf_sha256']
+                reference = self.source_pdfs.get((args['source_id'], sha))
+                if reference is None or type(page) is not int:
+                    raise ValueError('Choose an assigned primary PDF SHA-256 and an integer PDF file page')
+                key = (sha, page)
+                if key in self.pdf_page_receipts:
+                    result = {**self.pdf_page_receipts[key], 'reused':True}
+                else:
+                    execution = getattr(self,'execution',None)
+                    image = render_pdf_page(self.source_pdf_root, reference, page,
+                                            timeout=execution.remaining(15) if execution else 15)
+                    result = {'pdf_sha256':sha, 'pdf_page':page, 'image_sha256':hashlib.sha256(image).hexdigest(),
+                              'reused':False}
+                    self.pending_pdf_image = key, image
             elif name == 'read_task_input':
                 text = self.task_inputs[args['id']]
                 if 'pointer' in args:
