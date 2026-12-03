@@ -100,7 +100,7 @@ class WorkingGraphTests(unittest.TestCase):
             with (patch('basis.problem_inputs',return_value=problem),
                   patch('clean_stage.ArtifactStage',side_effect=prepare_stage),self.assertRaises(InputsPrepared)):
                 fg.global_stage(job,SimpleNamespace(execution=None),owner=fg.DIRECT,previous=previous,findings=findings,
-                    foundation_feedback=[(old_rejection,[]),(latest,last_issues)])
+                    foundation_feedback=[(old_rejection,{'issues':[]}),(latest,{'issues':last_issues})])
 
     def test_local_input_only_edit_preserves_other_drafts_and_checks_revision(self):
         spec, graph = (nl0.load(self.source/name) for name in ('spec.json','nl0.json'))

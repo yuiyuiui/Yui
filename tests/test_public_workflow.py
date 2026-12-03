@@ -36,7 +36,13 @@ class PublicEntryTests(unittest.TestCase):
             failed=ground/'0001/global/stage/accepted.json'
             self.assertEqual(nl0.load(failed)['source_reviews']['E001']['verdict'],'FAIL')
             pending=run/'global-graphs/0002/inputs/foundation-findings.json'
-            self.assertTrue(nl0.load(pending)['issues'])
+            feedback=nl0.load(pending)
+            self.assertEqual(len(feedback['issues']),2)
+            self.assertTrue(all('the stated source conditions are incomplete' in row['note'] for row in feedback['issues']))
+            [advice]=feedback['advisory_unverified']['source:E001']
+            self.assertEqual(advice['notes'],'Edition locator needs confirmation.')
+            self.assertEqual(set(advice['checks']),{'citation_checks.literature_identity','citation_checks.version_and_eligibility'})
+            self.assertEqual(advice['locations'],['nl0.json#/propositions/0/source/context'])
             selected=nl0.load(run/'global-selection.json')
             self.assertEqual(Path(selected['path']).parents[2].name,'0002')
             self.assertLess(failed.stat().st_mtime_ns,(run/'nl0/local/stage/execution-manifest.json').stat().st_mtime_ns)

@@ -217,7 +217,10 @@ class Case:
                         if self.job['policy']=='first-pass':
                             raise StageFailure('MATHEMATICAL_REVIEW_FAILED','Foundation review found a source or target defect',
                                                phase='nl0',evidence=directory/'global/stage/accepted.json')
-                        history.append((checked,issues))
+                        feedback={'issues':issues}
+                        advice=case_runner.foundation_advisories(source,directory)
+                        if advice:feedback['advisory_unverified']=advice
+                        history.append((checked,feedback))
                         continue
                     deferred=case_runner.repair_obligations(source,directory,verdicts=('UNVERIFIED',))['issues']+support
                     if deferred:write(directory/'local-notes.json',deferred)

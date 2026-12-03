@@ -80,6 +80,35 @@ def repair_obligations(source, campaign, *, verdicts=('FAIL','UNVERIFIED')):
             'baseline_content_sha256':digest(baseline),'issues':issues}
 
 
+def foundation_advisories(source, campaign):
+    """Carry locatable uncertainty from the current, qualified foundations reply."""
+    source,campaign=Path(source),Path(campaign)
+    directory=campaign/'global'
+    plan=a.nl0.load(campaign/'campaign.json')
+    if any(plan[key]!=bind(source/name) for key,name in [('graph','nl0.json'),('spec','spec.json')]):
+        return {}
+    raw=a.nl0.load(directory/'stage/accepted.json')
+    rows={'target':raw['target_review']} if 'target_review' in raw else {}
+    for group,kind in [('definition_reviews','definition'),('source_reviews','source')]:
+        rows.update({kind+':'+key:row for key,row in raw[group].items()})
+    result={}
+    for scope,row in rows.items():
+        groups={}
+        checks={'summary':row,**{'citation_checks.'+key:item for key,item in row.get('citation_checks',{}).items()}}
+        for check,item in checks.items():
+            if item['verdict']!='UNVERIFIED':continue
+            locations=[]
+            for location in dict.fromkeys(item['locations']):
+                try:a.global_location(directory,location)
+                except (OSError,ValueError,KeyError,TypeError,IndexError):continue
+                locations.append(location)
+            if not locations:continue
+            key=(item['notes'],tuple(sorted(locations)))
+            groups.setdefault(key,{'notes':item['notes'],'locations':locations,'checks':[]})['checks'].append(check)
+        if groups:result[scope]=list(groups.values())
+    return result
+
+
 def author_stage(job, root, budget, *, baseline=None, obligations=None, check_handoff=None, graph_history=None):
     if job.get('workflow_protocol'):
         import frozen_graph

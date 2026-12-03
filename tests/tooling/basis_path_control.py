@@ -243,6 +243,10 @@ def review_value(stage):
                     if props[index]['source']['context'].startswith('Initial reconstructed'):
                         row.update(verdict='FAIL',notes='Reconstructed fixture: the stated source conditions are incomplete.')
                         row['citation_checks']['context_completeness'].update(verdict='FAIL',notes=row['notes'])
+                        for key in ('literature_identity','version_and_eligibility'):
+                            row['citation_checks'][key].update(verdict='UNVERIFIED',notes='Edition locator needs confirmation.')
+                        row['citation_checks']['result_location'].update(verdict='UNVERIFIED',
+                            locations=['nl0.json#/propositions/999/source'])
         else:
             row['locations']=['/inference/argument']
             if pointer.startswith('/external_applications/'):

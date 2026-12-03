@@ -501,6 +501,9 @@ def global_author_prompt(owner, *, revision, foundation_retry=False):
     if foundation_retry:
         editing=('Use revision-base.json as your editing base. It is the latest candidate returned by foundations review. '
                  'Use its proof-outline.json if supplied and address the findings in foundation-findings.json. '
+                 'The advisory_unverified entries are optional. Correct a clear locator or register an already visible symbol '
+                 'when the supplied evidence supports the edit. Leave unresolved items requiring shared premise changes '
+                 'or a new argument for their own follow-up. '
                  'Keep definitions and sources untouched unless a finding or a necessary mathematical dependency requires changing them. '
                  'Preserve the actual target and original H.')
         if revision:
@@ -551,13 +554,13 @@ def global_stage(job, budget, *, owner, previous=None, findings=None, foundation
         if roots:write(inputs/'protected-roots.json',roots)
         write(inputs/'global-findings.json',findings)
     if foundation_feedback:
-        binding, issues = foundation_feedback[-1]
+        binding, feedback = foundation_feedback[-1]
         rejected=read_receipt(binding)
         rejected_record=nl0.load(binding['path'])
         write(inputs/REVISION_BASE,rejected)
         if 'outline' in rejected_record:
             write(inputs/graph_outline.FILENAME,read_outline(rejected_record))
-        write(inputs/FOUNDATION_FINDINGS,{'issues':issues})
+        write(inputs/FOUNDATION_FINDINGS,feedback)
         prior_graphs.extend(read_receipt(ref) for ref,_ in foundation_feedback[:-1])
         prior_graphs.append(rejected)
     if owner==BASIS:
