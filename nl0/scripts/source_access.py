@@ -157,9 +157,12 @@ def _fetch(directory,url,*,browser):
                 if key in captured:record[key]=captured[key]
         else:
             request=urllib.request.Request(url,headers={'User-Agent':'Yui-Source-Reader/1.0'})
-            with urllib.request.build_opener(Redirect(),PublicHTTPS()).open(request,timeout=30) as response:
-                raw=read_bytes(response,directory)
-                record.update(final_url=response.geturl(),http_status=response.status)
+            try:
+                with urllib.request.build_opener(Redirect(),PublicHTTPS()).open(request,timeout=30) as response:
+                    raw=read_bytes(response,directory)
+                    record.update(final_url=response.geturl(),http_status=response.status)
+            except http.client.HTTPException as error:
+                raise urllib.error.URLError(f'{type(error).__name__}: {error}') from error
         if len(raw)>LIMIT:raise ValueError('Source exceeds the 32 MiB retrieval limit')
         pdf=raw.startswith(b'%PDF-')
         document=path.with_suffix('.pdf' if pdf else '.html');__import__('staging_storage').write_bytes(document,raw)

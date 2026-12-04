@@ -1,4 +1,5 @@
 """Read-only source transport failures are explicit, not source-verification passes."""
+import http.client
 import io
 import harness_support
 import importlib.util
@@ -9,7 +10,7 @@ import sys
 import tempfile
 import unittest
 import urllib.error
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import source_access as access
 import shutil
 
@@ -272,11 +273,28 @@ class SourceAccessTests(unittest.TestCase):
             stage=ArtifactStage(root/'stage','Synthetic control.',phase='nl0-authoring',kind='nl0',inputs=manifest)
             try:
                 with patch.object(access,'public_url'),patch.object(access.urllib.request,'build_opener') as builder:
-                    response=builder.return_value.open.return_value.__enter__.return_value
-                    response.read.side_effect=io.BytesIO(b'<p>Complete source statement.</p>').read
-                    response.geturl.return_value='https://example.org';response.status=200
-                    result=stage.dispatch('read_external_source',{'url':'https://example.org'})
+                    url='https://example.org/paper.pdf'
+                    body=pdf_bytes('Complete source statement.')
+                    header=b'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n'
+                    responses=[]
+                    for data, terminator in ((body[:len(body)//2],b''),(body,b'0\r\n\r\n')):
+                        chunk=f'{len(data):x}\r\n'.encode('ascii')+data+b'\r\n'
+                        connection=Mock()
+                        connection.makefile.return_value=io.BytesIO(header+chunk+terminator)
+                        response=http.client.HTTPResponse(connection)
+                        response.begin()
+                        response.url=url
+                        responses.append(response)
+                    builder.return_value.open.side_effect=responses
+
+                    failed=stage.dispatch('read_external_source',{'url':url})
+                    self.assertEqual(failed['status'],'UNAVAILABLE')
+                    self.assertIn('IncompleteRead',failed['reason'])
+                    self.assertEqual(failed['primary_evidence_candidates'],[])
+                    self.assertNotIn('document',failed)
+                    result=stage.dispatch('read_external_source',{'url':url})
                 self.assertEqual(result['status'],'READABLE')
+                self.assertEqual(Path(result['document']['path']).read_bytes(),body)
                 self.assertEqual(len(result['evidence']),3)
                 self.assertEqual(len(result['primary_evidence_candidates']),2)
                 for row in result['evidence']:
