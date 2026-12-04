@@ -12,7 +12,7 @@ import audit_a_campaign as campaign
 import audit_reuse
 from audit_rejections import RejectedReviews
 from clean_stage import ArtifactStage
-from controller_common import bind, manifest, write
+from controller_common import bind, copy_problem_documents, manifest, write
 from execution_health import StageFailure, require_review_execution
 from role_sessions import Sessions
 import nl0
@@ -133,6 +133,7 @@ def run(job, budget, audit_budget, progress, author_stage, repair_obligations, *
                 if stop.is_set():return None
                 author=root/'nl0'/f'local-{label}-{rid}-{revision:04d}'
                 inputs=author/'inputs';inputs.mkdir(parents=True)
+                copy_problem_documents(root/'inputs',inputs)
                 write(inputs/'packet.json',nl0.packet(own_data,rid))
                 write(inputs/'findings.json',review);manifest(inputs)
                 validator=NodePatch(own,rid,author,rejections=rejected)

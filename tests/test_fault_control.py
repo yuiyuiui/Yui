@@ -339,6 +339,7 @@ class GapDecisionTests(FaultFixture,unittest.TestCase):
 
     def test_tampered_clarification_is_rejected_at_consumption(self):
         from gap_exchange import decide
+        self.clarification.write_text('补充推导：\n'+r'\alpha_{k+1}=\alpha_k+1 '*240)
         def choose(incident):
             if self.waiter.state.get('decision_rejected'):
                 self.assertIn('Clarification bytes changed',self.waiter.state['decision_rejected'])

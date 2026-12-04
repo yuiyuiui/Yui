@@ -1,4 +1,4 @@
-"""Operator decisions on a live pre-freeze author's located proof gap."""
+"""Operator decisions on a live proof author's located gap."""
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
@@ -18,7 +18,7 @@ STAGE = 'gap-decision'
 ACTIONS = ('continue', 'stop')
 SOURCE_CHAIN = obj({'source': SOURCE_SPAN, 'operation_order': array(TEXT, minItems=1),
                     'consumer': TEXT, 'failed_step': TEXT})
-NOTE_BYTES = 4096
+INLINE_NOTE_BYTES = 4096
 
 
 def saved_drafts(stage):
@@ -26,20 +26,25 @@ def saved_drafts(stage):
     if stage.mode == 'basis-authoring':
         numbers = {validator.attempt, validator.last_checked}
         paths = [validator.out/'candidates'/f'{number:04d}'/'basis.json' for number in numbers if number]
+    elif stage.mode == 'nl0-local-repair':
+        paths = [validator.source/'nl0.json']
+        if validator.attempt:
+            paths.append(validator.out/'candidates'/f'{validator.attempt:04d}'/'nl0.json')
+        if isinstance(validator.selected, Path):
+            paths.append(validator.selected/'nl0.json')
     else:
         numbers = {validator.attempt, validator.last_valid_candidate}
         paths = [validator.directory/f'candidate-{number:04d}.json' for number in numbers if number]
         paths.append(validator.directory/'assigned-local-proofs.json')
-    return [bind(path) for path in sorted(paths) if path.is_file()]
+    return [bind(path) for path in sorted(set(paths)) if path.is_file()]
 
 
 def note(path):
     if path.is_symlink() or not path.is_file():
         raise ValueError('Select a regular Markdown clarification file')
-    with path.open('rb') as stream:
-        raw = stream.read(NOTE_BYTES+1)
-    if len(raw) > NOTE_BYTES or not raw.decode('utf-8').strip():
-        raise ValueError(f'Clarification must contain 1–{NOTE_BYTES} bytes of UTF-8 text')
+    raw = path.read_bytes()
+    if not raw.decode('utf-8').strip():
+        raise ValueError('Clarification must contain nonempty UTF-8 text')
     return raw
 
 
@@ -173,9 +178,20 @@ def request(stage, report):
             'expires_at_utc': expires.isoformat() if expires else None})
     receipt = bind(gate.logs/'error-incidents'/(state['incident']+'.json'))
     if state['control']['action'] == 'stop':
-        stage.execution.update(gap_stop=receipt)
+        with stage.execution.lock:
+            if 'gap_stop' not in stage.execution.state:
+                stage.execution.update(gap_stop=receipt)
+        if stage.mode == 'nl0-local-repair':
+            execution.request_cancel(gate.root)
         raise execution.Cancelled('Operator confirmed stop on '+report['status']+' ('+state['incident']+')')
-    return {'status': 'GAP_CLARIFIED', 'incident': state['incident'], 'report_status': report['status'],
-            'stage_complete': False, 'mathematical_acceptance': False, 'decision_receipt': receipt,
-            'clarification': gate.clarification,
-            'instruction': 'Continue this original author assignment. Check the clarification against the frozen proof; it grants no proof or review acceptance.'}
+    incident, clarification = state['incident'], gate.clarification
+    result = {'status': 'GAP_CLARIFIED', 'incident': incident, 'report_status': report['status'],
+              'stage_complete': False, 'mathematical_acceptance': False, 'decision_receipt': receipt,
+              'instruction': 'Continue this original author assignment. Check the clarification against the frozen proof; it grants no proof or review acceptance.'}
+    if len(clarification.encode('utf-8')) <= INLINE_NOTE_BYTES:
+        result['clarification'] = clarification
+    else:
+        stage.supplied_materials[incident] = clarification
+        result.update(preview=clarification[:1600], clarification_sha256=state['control']['clarification']['sha256'])
+        result['instruction'] += ' Read the full clarification with read_supplied_material for this incident. Follow the returned continuation coordinates.'
+    return result

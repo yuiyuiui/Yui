@@ -75,20 +75,20 @@ class ArtifactStage(pilot.Stage):
         self.output_verbosity='high' if kind=='nl0' or phase=='basis-authoring' else 'low'
         self.library_probes=0
         self.continuation_prompt = ('Continue from your saved work and actual tool feedback. '
-            'Take the next concrete step; submit when complete or report a genuine terminal obstacle.')
+            'Take the next concrete step. Submit when complete or report a genuine obstacle.')
         if kind=='nl0':
             self.continuation_prompt=('Continue constructing the actual NL0 from your own draft and source evidence. '
                 'Ordinary unfinished work is not an obstacle report: make the next concrete source query, '
-                'draft or local edit. Preserve the active proof route. Report a terminal gap only for an actual '
+                'draft or local edit. Preserve the active proof route. Report a gap only for an actual '
                 'unsupported mathematical implication with concrete mathematical grounds.')
         if kind not in {'json', 'nl0'}:
             raise ValueError('Unknown artifact contract')
-        from frozen_graph import BASIS, DIRECT, LOCAL, REFINEMENT_BASE, AuthorContract
+        from frozen_graph import BASIS, DIRECT, LOCAL, AuthorContract
         from fault_control import run_root
         owner=run_root(self.logs)/'job.json'
-        self.material_requests=(phase in {BASIS,DIRECT,LOCAL,'basis-authoring'} and owner.is_file()
-                                and json.loads(owner.read_text()).get('workflow_protocol')=='yui-workflow-1')
-        self.gap_wait=self.material_requests and REFINEMENT_BASE not in self.task_inputs
+        self.gap_wait=(phase in {BASIS,DIRECT,LOCAL,'basis-authoring','nl0-local-repair'} and owner.is_file()
+                       and json.loads(owner.read_text()).get('workflow_protocol')=='yui-workflow-1')
+        self.material_requests=self.gap_wait and phase!='nl0-local-repair'
         self.author_closing = kind == 'nl0' and phase not in {BASIS, DIRECT}
         if kind == 'nl0':
             if validator is not None or not self.task_inputs:
@@ -199,11 +199,15 @@ class ArtifactStage(pilot.Stage):
                         'lookup or draft edit. TASK_INCOMPLETE is unavailable for NL0 authoring. '
                         'Difficulty or a long run is not evidence of a mathematical gap.')
         if self.gap_wait:
-            guidance=('For SUSPECTED_GAP and SUBSTANTIVE_GAP include source_chain with the frozen original line range, '
-                'operations in the source order, the actual consumer and the exact step still unsupported in that order. '
-                'Save available drafts first. The live call waits for the operator. Continue this assignment if it returns a clarification.')
+            guidance=('Before reporting SUSPECTED_GAP or SUBSTANTIVE_GAP, reread the relevant frozen original proof '
+                'with read_task_input. Check the same objects, premises and operation order. Work through the original '
+                'steps in order and try an equivalent local repair under the allowed premises. If the implication '
+                'still fails, save available drafts and report source_chain with the original line range, ordered '
+                'operations, actual consumer and first unsupported step. The call waits for clarification or a stop '
+                'decision. On clarification, continue this assignment.')
             next(tool for tool in self.tools if tool['name']=='report_obstacle')['description'] += ' '+guidance
             self.input_prompt += '\n'+guidance
+            self.continuation_prompt += ' '+guidance
         if phase=='nl0-local-authoring':
             import graph_repair
             schema=graph_repair.batch_schema()
@@ -296,15 +300,15 @@ class ArtifactStage(pilot.Stage):
                 'Only reading a checked local proof candidate records a same-author closing inspection.',
                 {'candidate':{'type':'integer'},'inference':{'type':'string'}},required))
         self.supplied_materials={}
-        if self.material_requests:
+        if self.gap_wait or self.material_requests:
             self.tools.append(pilot.carrier.tool('read_supplied_material','Read a bound operator attachment by incident and line range.',
                 {'incident':artifact_protocol.STRING,'start':{'type':'integer'},'end':{'type':'integer'},'column':{'type':'integer'}},
                 ['incident','start','end']))
-            if kind=='nl0':
-                self.input_prompt+=(' If a missing original page or unreadable displayed formula blocks a required derivation, '
-                    'request the material with report_obstacle and MISSING_SOURCE_STATEMENT before returning the graph '
-                    'for that same issue. Give the citation, exact page or display, and the affected inference. '
-                    'Keep independent work and any valid conditional derivation supported by a complete secondary statement.')
+        if self.material_requests and kind=='nl0':
+            self.input_prompt+=(' If a missing original page or unreadable displayed formula blocks a required derivation, '
+                'request the material with report_obstacle and MISSING_SOURCE_STATEMENT before returning the graph '
+                'for that same issue. Give the citation, exact page or display, and the affected inference. '
+                'Keep independent work and any valid conditional derivation supported by a complete secondary statement.')
         if library and self.imported_lean_publication and owner.is_file():
             self.tools.append(pilot.carrier.tool('wait_for_lean_dependency',
                 'Request the operator action named by an outstanding import or access receipt. Public compiler and dependency failures stay with the author.',

@@ -174,8 +174,8 @@ still fail the subsequent independent Audit A.
 A needed statement in the supplied proof is initially a proof obligation:
 derive it locally, export a proved N, or supply an exactly verified source.
 The fact that the current draft has not done so yet is not a mathematical
-obstruction. Missing inventory, source registration or exposition is work to
-complete, not by itself a terminal gap report. If reporting an actual obstacle,
+obstruction. Complete missing inventory, source registration and exposition as
+part of ordinary drafting. If reporting an actual obstacle,
 identify the concrete implication and the mathematical difficulty encountered
 during normal understanding, checking and completion, rather than only noting
 that no proof/source has yet been entered. This imposes no fixed time/attempt
@@ -188,15 +188,14 @@ the complete argument into NL0 without interrupting the user for each item.
 Completion must preserve the original target, the original theorem hypotheses
 and the core proof strategy.
 
-If a step remains blocked after normal understanding, checking and completion
-attempts, carefully assess the obstacle: is it work needed for ordinary
-rigorous expansion, or a substantive gap in the original proof? The model
-should make this judgment from the mathematical content and actual progress;
-no fixed elapsed-time limit or attempt count is a mathematical criterion.
+When a step stalls, reread the relevant frozen original proof. Check the same
+objects, premises and operation order, work through the original steps, and
+try an equivalent local repair under the allowed premises. Judge any remaining
+gap from the mathematics and the actual attempts.
 
-If the obstacle is judged to be a substantive proof gap, stop NL0 construction
-for the current proof, preserve the completed work, and report the gap's
-location, the unsupported implication and the grounds for that judgment.
+For a remaining mathematical gap, preserve completed work and report the
+original location, operation order, actual consumer and first unsupported step.
+In a live GAP call, wait for the operator's clarification or stop decision.
 Do not automatically start new research on the original problem, seek a new
 core proof strategy, or modify the original theorem to make the proof pass.
 
@@ -210,7 +209,7 @@ limitations alone are not evidence of a mathematical error.
 In the isolated NL0 carrier, unfinished source registration, JSON bookkeeping or
 ordinary drafting calls for the next actual query, draft or local edit, not an
 obstacle report. Keep the own draft and continue within its remaining budget. A
-terminal mathematical-gap report must identify a genuinely unsupported
+mathematical-gap report must identify a genuinely unsupported
 mathematical implication and its grounds, rather than merely restating that
 the requested artifact is not finished. A stage outcome is not whole-task
 completion; ordinary failed candidates return to bounded correction/review.

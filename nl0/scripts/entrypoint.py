@@ -93,7 +93,7 @@ def parsers(commands):
     p=commands.add_parser('basis-decision',help='Choose an exact retained class-4 basis action')
     p.add_argument('run',type=Path);p.add_argument('--incident',required=True)
     p.add_argument('--action',choices=['stop','continue','accept-conditional'],required=True)
-    p=commands.add_parser('gap-decision',help='Clarify or stop a live pre-freeze author GAP report')
+    p=commands.add_parser('gap-decision',help='Clarify or stop a live proof author GAP report')
     p.add_argument('run',type=Path);p.add_argument('--incident',required=True)
     p.add_argument('--action',choices=['continue','stop'],required=True);p.add_argument('--clarification',type=Path)
 

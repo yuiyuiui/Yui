@@ -285,6 +285,35 @@ class BasisCaseBatchTests(unittest.TestCase):
             self.assertTrue((root/'delivery/nl0/audit-a.json').is_file())
             self.assertEqual(delivery.verify(root/'delivery')['scope'],'UNCONDITIONAL_LEAN')
 
+    def test_refinement_gap_resumes_the_original_turn_and_requires_audit_of_the_cut(self):
+        from controller_common import bind
+        import source_preparation
+        with tempfile.TemporaryDirectory() as raw:
+            base=Path(raw).resolve();problem=base/'proof.md';problem.write_text(TARGET)
+            job=jobs.prepare(problem,track='full',profiles=harness_support.PROFILES,output=base/'run',
+                             max_concurrency=1,time_budget_seconds=150,stop_after='nl0')
+            [(root,result)]=self.batch(base,['direct-refinement+refinement-gap'],[job])
+            self.assertEqual(result['status'],'CANCELLED',result)  # Fixture stops at the audited NL0 checkpoint.
+            [stage]=(root/'nl0').glob('refine-*/stage')
+            [path]=(stage/'gap-decision/error-incidents').glob('*.json')
+            event=ir.load(path)
+            self.assertEqual(event['state'],'USER_DECIDED')
+            self.assertEqual(event['control']['action'],'continue')
+            self.assertIn(bind(stage/'case/candidate-0001.json'),event['checkpoint']['drafts'])
+            calls=[row['params'] for row in map(json.loads,(stage/'events.jsonl').read_text().splitlines())
+                   if row.get('method')=='item/tool/call']
+            submitted=next(row for row in calls if row['tool']=='submit_draft')
+            self.assertEqual(submitted['turnId'],event['checkpoint']['native_call']['turn_id'])
+            self.assertEqual(submitted['threadId'],event['checkpoint']['native_call']['thread_id'])
+            checkpoint=ir.load(root/'stage-checkpoint.json')
+            authority={k:b['path'] for k,b in ir.load(root/'handoffs/audited-nl0.json')['files'].items()}
+            self.assertEqual(ir.load(checkpoint['artifact']['path']),authority)
+            coarse=ir.load(root/'handoffs/audited-coarse-0001.json')['files']
+            self.assertNotEqual(coarse['graph'],bind(authority['graph']))
+            self.assertNotIn('R003',ir.load(coarse['audit_a']['path'])['inference_reviews'])
+            self.assertEqual(ir.load(authority['audit_a'])['inference_reviews']['R003']['verdict'],'PASS')
+            self.assertTrue(source_preparation.read_source(**authority)[0][0]['current_standard_receipt_valid'])
+
     def test_substantive_local_gap_requires_source_chain_and_stops_with_receipt(self):
         from controller_common import bind, verify_bindings
         with tempfile.TemporaryDirectory() as raw:

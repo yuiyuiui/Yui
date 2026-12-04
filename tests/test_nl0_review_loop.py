@@ -3,10 +3,12 @@ import harness_support
 from audit_a_fixtures import synthetic_stage, canonical_propositional_case
 from copy import deepcopy
 import json
+import os
 from pathlib import Path
 import shutil
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -15,8 +17,13 @@ import case_runner
 from clean_stage import ArtifactStage
 from controller_common import bind, manifest, write
 import concurrency
+import execution_state as execution
+import fault_control
+import gap_exchange
 import nl0_review_loop as loop
 from run_resources import retention
+
+INVALID_STEP = 'The equality 0=1 follows by reflexivity.'
 
 
 class NL0ReviewLoopTests(unittest.TestCase):
@@ -33,7 +40,8 @@ class NL0ReviewLoopTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def exercise(self,global_failure=False,global_escalation=False,both_local_fail=False,remove_blocked_node=False,
-                 source=None,repeat=None,route_graph=False,seed=None,merge_review=None,missing_packet=False):
+                 source=None,repeat=None,route_graph=False,seed=None,merge_review=None,missing_packet=False,
+                 job=None, gap_author=None):
         source=source or harness_support.CORE/'tests/fixtures/closed-addition'
         if merge_review:
             from basis_fixtures import add_external_applications, artifact, dependency
@@ -44,7 +52,7 @@ class NL0ReviewLoopTests(unittest.TestCase):
             campaign.nl0.usage.bind(graph,{row['path'] for row in spec['inputs']})
             write(source/'nl0.json',graph)
         node_count=len(json.loads((source/'nl0.json').read_text())['inferences'])
-        turns=threading.Barrier(node_count) if both_local_fail else None
+        turns=threading.Barrier(node_count) if both_local_fail and gap_author is None else None
         def author(job,directory,budget,*,baseline=None,obligations=None,check_handoff=None):
             stage=ArtifactStage(directory/'stage','Synthetic global author assignment.',phase='nl0-authoring',budget=budget,library=False)
             self.workspaces.append(stage.work)
@@ -98,6 +106,9 @@ class NL0ReviewLoopTests(unittest.TestCase):
                         self.assertFalse(reply.get('stage_complete'),reply)
                         self.assertIn('AUDIT_A_REPAIR_REQUIRED',reply['error'])
                     row['argument'][0]['text']+=' Local explanation completed.'
+                    if gap_author:
+                        if n==1:gap_author(stage,row)
+                        else:row['argument'][0]['text']=row['argument'][0]['text'].replace(' '+INVALID_STEP,'')
                     artifact={'inference':row}
                 validator(artifact)
                 exposure={'status':'NATIVE-CODEX-CONTEXT-CHECK-PASSED','configured_model':stage.model,'errors':[]}
@@ -106,6 +117,9 @@ class NL0ReviewLoopTests(unittest.TestCase):
                 failed=(role=='audit-a-global' and (global_failure or seed in {'global','merge'})
                         and (n==1 or repeat=='cycle' and n==2))
                 local_failed=(role.startswith('audit-a:') and n==1 and (both_local_fail or role=='audit-a:R001'))
+                if gap_author and role.startswith('audit-a:'):
+                    packet=campaign.nl0.load(stage.logs.parent/'packet.json')
+                    local_failed=local_failed or INVALID_STEP in packet['inference']['argument'][0]['text']
                 if merge_review=='repair' and role=='audit-a:R002' and n==2:
                     self.assertIn('-final-',stage.logs.parent.parent.name)
                     local_failed=True
@@ -169,13 +183,131 @@ class NL0ReviewLoopTests(unittest.TestCase):
                 self.assertEqual(gate['accepted'],seed=='local')
                 loop.RejectedReviews(()).record(directory,previous,'R001' if seed=='local' else 'global')
                 prior.append(directory)
-            result=loop.run({'root':str(self.root),'case':'closed-addition','policy':'normal'},self.serial,self.local,
+            result=loop.run(job or {'root':str(self.root),'case':'closed-addition','policy':'normal'},self.serial,self.local,
                 lambda *a,**k:None,author,case_runner.repair_obligations,route_graph=route_graph,prior=prior,
                 restored=(previous if seed!='merge' else initial_source) if seed else None)
         data=campaign.nl0.validate(result['graph'],result['spec'],result['audit_a'])[0]
         self.assertTrue(data['current_standard_receipt_valid'])
         self.assertEqual(self.local.report()['active_model_stages'],0)
         return result
+
+    def run_node_gaps(self, action):
+        import jobs
+        root=self.root.resolve()
+        proof=root/'original.md';proof.write_text('For naturals a and b, if a=b then a+0=b.\nUse equality symmetry and the additive identity.\n')
+        large=root/'long.md';small=root/'short.md'
+        large.write_text('核对原论文的等式。\n'+r'\alpha_{k+1}=\alpha_k+\frac{1}{1+k^2}\quad '*1200+'\n'+INVALID_STEP+'\n')
+        clarification='Use the additive identity before substitution.\n'
+        small.write_text(clarification.ljust(4096))
+        job=jobs.prepare(proof,track='nl0',profiles=harness_support.PROFILES,output=root/'case',max_concurrency=2)
+        self.root=Path(job['root']);recorder=execution.Recorder(self.root,job['case'],{},time_budget_seconds=45)
+        budgets=concurrency.CaseBudgets(2,execution=recorder)
+        self.serial,self.local=budgets.serial,budgets.audit
+        self.gap_stages={};operator_errors=[]
+
+        def patch_after_gap(stage,row):
+            rid=stage.validator.rid;self.gap_stages[rid]=stage
+            original=stage.dispatch('read_task_input',{'id':'problem.md','start':2,'end':2})
+            self.assertIn('Use equality symmetry and the additive identity.',original['text'])
+            saved=stage.dispatch('check_draft',{'artifact':{'inference':row}})
+            self.assertTrue(saved['accepted'],saved)
+            stage.started=time.monotonic();stage.process_owner=execution.identity(os.getpid())
+            stage.active_tool_call={'thread_id':rid,'turn_id':'synthetic-turn','call_id':'gap-'+rid}
+            result=stage.dispatch('report_obstacle',{'status':'SUSPECTED_GAP','location':rid,
+                'basis':'The local explanation needs a missing intermediate equality.',
+                'explanation':'The current derivation does not justify the last equality.',
+                'partial_progress':'The current R draft is saved.',
+                'source_chain':{'source':{'from_task':'problem.md','start_line':2,'end_line':2},
+                    'operation_order':['Use symmetry','Apply the additive identity'],'consumer':rid,
+                    'failed_step':'The supplied last implication still needs justification.'}})
+            self.assertEqual(result['status'],'GAP_CLARIFIED',result)
+            self.assertFalse(result['stage_complete']);self.assertFalse(result['mathematical_acceptance'])
+            if rid=='R002':
+                self.assertEqual(result['clarification'],small.read_text())
+                return
+            self.assertNotIn('clarification',result)
+            self.assertEqual(result['clarification_sha256'],bind(large)['sha256'])
+            other=next(row for row in fault_control.pending(self.root) if row['stage']=='gap-decision')
+            denied=stage.dispatch('read_supplied_material',{'incident':other['incident'],'start':1,'end':3})
+            self.assertIn('error',denied)
+            pages=0;lines={};start=1;column=0
+            while start is not None:
+                page=stage.dispatch('read_supplied_material',{'incident':result['incident'],'start':start,'end':3,'column':column})
+                self.assertIn('text',page)
+                for line in page['text'].splitlines():
+                    number,part=line.split(': ',1)
+                    lines[number]=lines.get(number,'')+part
+                pages+=1
+                start,column=page['next_start'],page['next_column']
+            self.assertGreater(pages,1)
+            self.assertEqual(list(lines.values()),large.read_text().splitlines())
+            row['argument'][0]['text']+=' '+lines['3']
+
+        def wait_for(probe):
+            deadline=time.monotonic()+18
+            while time.monotonic()<deadline:
+                value=probe()
+                if value:return value
+                time.sleep(.02)
+            raise AssertionError('Timed out waiting for the synthetic GAP controller')
+
+        def choose():
+            try:
+                def waits():
+                    rows={row['error']['report']['location']:row for row in fault_control.pending(self.root)
+                          if row['stage']=='gap-decision'}
+                    return rows if set(rows)=={'R001','R002'} else None
+                rows=wait_for(waits)
+                for rid, row in rows.items():
+                    self.assertFalse(self.gap_stages[rid].accepted)
+                    self.assertIn(bind(self.gap_stages[rid].validator.selected/'nl0.json'),row['checkpoint']['drafts'])
+                if action=='stop':
+                    gap_exchange.decide(self.root,rows['R002']['incident'],'stop')
+                    return
+                gap_exchange.decide(self.root,rows['R001']['incident'],'continue',large)
+                rejected=self.root/'audit-a/local-0001-R001-0002/rejected-review.json'
+                wait_for(rejected.is_file)
+                self.assertEqual(campaign.nl0.load(rows['R002']['path'])['state'],'PAUSED_ERROR')
+                self.assertFalse((self.gap_stages['R002'].logs/'accepted.json').exists())
+                gap_exchange.decide(self.root,rows['R002']['incident'],'continue',small)
+            except BaseException as error:
+                operator_errors.append(error);execution.request_cancel(self.root)
+
+        with patch.object(fault_control,'queue_notification',return_value={'status':'PENDING','reason':'synthetic test'}):
+            operator=threading.Thread(target=choose,daemon=True);operator.start()
+            try:
+                if action=='stop':
+                    with self.assertRaises(execution.Cancelled):
+                        self.exercise(both_local_fail=True,job=job,gap_author=patch_after_gap)
+                    result=execution.gap_stop_outcome(recorder)
+                else:
+                    result=self.exercise(both_local_fail=True,job=job,gap_author=patch_after_gap)
+            finally:
+                operator.join(3);recorder.close('CANCELLED')
+        self.assertFalse(operator.is_alive())
+        if operator_errors:raise operator_errors[0]
+        return result
+
+    def test_parallel_node_gap_clarification_is_local_and_long_proof_still_gets_reviewed(self):
+        result=self.run_node_gaps('continue')
+        reviewer=self.root/'audit-a/local-0001-R001-0002/R001/stage/accepted.json'
+        self.assertEqual(campaign.nl0.load(reviewer)['verdict'],'FAIL')
+        self.assertEqual(self.counts['nl0-author:R001'],2)
+        self.assertEqual(self.counts['nl0-author:R002'],1)
+        self.assertNotIn(INVALID_STEP,Path(result['graph']).read_text())
+        self.assertTrue(all(row['verdict']=='PASS' for row in campaign.nl0.load(result['audit_a'])['inference_reviews'].values()))
+
+    def test_confirmed_node_gap_stops_the_case_and_wakes_another_waiter(self):
+        result=self.run_node_gaps('stop')
+        self.assertEqual(result['task_outcome'],'USER_STOPPED_ON_GAP_REPORT')
+        receipt=campaign.nl0.load(result['gap_decision']['path'])
+        self.assertEqual(receipt['error']['report']['location'],'R002')
+        self.assertEqual(receipt['state'],'USER_DECIDED')
+        self.assertEqual(receipt['control']['action'],'stop')
+        other=campaign.nl0.load(self.gap_stages['R001'].logs/'gap-decision/error-state.json')
+        self.assertEqual(other['state'],'CANCELLED')
+        self.assertFalse(any(stage.work.exists() for stage in self.gap_stages.values()))
+        self.assertEqual(self.local.report()['active_model_stages'],0)
 
     def test_warm_repair_envelope_is_ignored_but_changed_original_evidence_reopens_global_review(self):
         from audit_rejections import review_key

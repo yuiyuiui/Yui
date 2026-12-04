@@ -18,6 +18,7 @@ imported_code='imported-lean' in options[1:]
 ported_code='port' in options[1:]
 graph_continuation='graph-continuation' in options[1:]
 refine_after_audit='refine-after-audit' in options[1:]
+refinement_gap='refinement-gap' in options[1:]
 stop_before_revision='stop-before-revision' in options[1:]
 tests = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(tests), str(run/'runtime/nl0/scripts'), str(run/'runtime/nl02lean/scripts'),
@@ -50,6 +51,13 @@ def gap_report(status, consumer):
         source_chain={'source':{'from_task':'problem.md','start_line':1,'end_line':1},
             'operation_order':['Apply the additive identity at a','Substitute a=b'],
             'consumer':consumer,'failed_step':'The attempted substitution omitted the additive identity.'})
+
+
+def clarified_gap(consumer):
+    report=gap_report('SUSPECTED_GAP',consumer)
+    return ('const gap = await tools.report_obstacle('+json.dumps(report)+');'
+            'text(gap); if (!JSON.stringify(gap).includes("Apply the additive identity before substitution")) '
+            'throw new Error("Missing operator clarification");')
 
 
 def author_code(stage):
@@ -207,7 +215,8 @@ def author_code(stage):
         graph=json.loads(stage.task_inputs[fg.REFINEMENT_BASE])['graph']
         split=harness_support.addition_split(graph)
         split['inferences'][-1]['argument'][0]['text']+=' The second equality also follows directly from H001.'
-        code=call('check_draft',artifact={'refine_candidate':1,'splits':[split]})
+        code=clarified_gap('R002') if refinement_gap else ''
+        code+=call('check_draft',artifact={'refine_candidate':1,'splits':[split]})
         graph['propositions']+=split['propositions']
         graph['inferences'][1:]=split['inferences']
         candidate=2
@@ -369,10 +378,7 @@ def scripted(stage):
             return call('save_basis_draft',artifact=route)+call('prepare_basis_graph',candidate=stage.validator.attempt+1,prove=False)
         save=call('save_basis_draft',artifact=route)
         if mode=='gap-continue':
-            report=gap_report('SUSPECTED_GAP','B067')
-            save+=('const gap = await tools.report_obstacle('+json.dumps(report)+');'
-                   'text(gap); if (!JSON.stringify(gap).includes("Apply the additive identity before substitution")) '
-                   'throw new Error("Missing operator clarification");')
+            save+=clarified_gap('B067')
         return save+call('prepare_basis_graph',candidate=stage.validator.attempt+1,prove=False)+call('submit_draft',artifact=value)
     if stage.mode=='basis-frontier':
         item=json.loads(stage.task_inputs['frontier-item.json'])
@@ -535,7 +541,7 @@ if __name__ == '__main__':
         save_checkpoint=workflow_checkpoint.write
         def operator_checkpoint(path,record):
             save_checkpoint(path,record)
-            if mode=='evidence-repair' and record.get('status')=='WAITING' and record['stage']=='nl0':
+            if (mode=='evidence-repair' or refinement_gap) and record.get('status')=='WAITING' and record['stage']=='nl0':
                 queue_controller.cancel_batch([run])
         register=execution_state.Recorder.register_process
         def registered(recorder,process,kind,*args,**kw):
@@ -554,12 +560,12 @@ if __name__ == '__main__':
                                 'relabel-residual':'accept-conditional','planned-stop':'stop','planned-continue':'continue'}.get(mode,mode)
                         subprocess.run(gate.state['decisions'][action],check=True,capture_output=True,timeout=15)
                 gate.wait=choose
-            elif gate.stage=='gap-decision' and mode in {'gap-continue','local-gap'}:
+            elif gate.stage=='gap-decision' and (refinement_gap or mode in {'gap-continue','local-gap'}):
                 def choose(_):
                     assert fixture.stage.accepted is None
                     count=len(fixture.calls)
-                    command=list(gate.state['decisions']['continue' if mode=='gap-continue' else 'stop'])
-                    if mode=='gap-continue':
+                    command=list(gate.state['decisions']['stop' if mode=='local-gap' else 'continue'])
+                    if mode!='local-gap':
                         note=run/'operator.md';note.write_text('Apply the additive identity before substitution.')
                         command[-1]=str(note)
                     subprocess.run(command,check=True,capture_output=True,timeout=15)
@@ -592,7 +598,8 @@ if __name__ == '__main__':
             if result['status']=='PAUSED_ERROR' and not unexpected:
                 queue_controller.cancel_batch([run])
                 result=ir.load(run/'case-result.json')['result']
-    if unexpected or fixture.failures or result['status']=='CANCELLED' and not stop_before_revision and mode not in {'late','late-proof','first-pass','deadline-decision','cancel-native','cancel-review','stalled-graph','local-gap','first-pass-edge','evidence-repair'}:
+    if unexpected or fixture.failures or (result['status']=='CANCELLED' and not (stop_before_revision or refinement_gap)
+            and mode not in {'late','late-proof','first-pass','deadline-decision','cancel-native','cancel-review','stalled-graph','local-gap','first-pass-edge','evidence-repair'}):
         print('Fixture failures:',unexpected,fixture.failures,'result:',result,flush=True)
         raise SystemExit(2)
     raise SystemExit(0 if result['completion']['workflow_completed'] else 1)
