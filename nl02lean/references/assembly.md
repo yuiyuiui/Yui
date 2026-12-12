@@ -1,8 +1,11 @@
 # Postprocessing: connect checked nodes into the source-facing Lean proof
 
-After every required local body is checked, the controller first attempts
-mechanical assembly using the frozen mapping. Invoke the serial **connection
-author** only for actual connection/library-discharge repair. It retains its own
+After every required local body is checked, automatic translation hands the
+selected proof bundle to Audit B. Its export compiles the connected
+`Translation.P` together with `AuditBExport.P` in a single module. A separate
+kernel inspection checks the exported signatures and dependencies.
+Invoke the serial **connection author** only for actual connection or
+library-discharge repair. It retains its own
 conversation and checked candidates, separate from pre-freeze review. Normal
 final Audit B is machine-only and inherits that frozen semantic authority.
 Only a proof-valid interface deviation opens an independent B-final review.
@@ -68,14 +71,21 @@ background notes; retain their node-local reference locations.
 
 ## Repair and handoff
 
-`GRAPH_ASSEMBLY_REPAIR_REQUIRED` means that all local bodies were retained but
-the graph's whole-file check did not pass. Selection, retained-round reading,
-Audit B preparation and mapping preparation accept it as repair input, using
-the same policy as `FRAGMENT_ASSEMBLED`. Keep the original report and its
-compiler feedback unchanged. This input eligibility does not grant compiler
-or final acceptance. Partial `GRAPH_REPAIR_REQUIRED` / `GRAPH_UNFINISHED`
-rounds stay with local diagnosis/recovery; they cannot supply a complete
-assembly merely through their status labels.
+The automatic route saves `GRAPH_ASSEMBLY_PENDING` with `assembly: null`.
+Use the Audit B records for the actual export outcome. Standalone
+`run_graph.py` and `workflow.py run` retain the fragment check and record
+`FRAGMENT_ASSEMBLED` or `GRAPH_ASSEMBLY_REPAIR_REQUIRED` according to its
+result. Keep the original round and any compiler feedback unchanged.
+All three states allow selection and preparation of the bound proof bundle.
+Final acceptance still requires a checked export and independent inspection.
+Partial `GRAPH_REPAIR_REQUIRED` / `GRAPH_UNFINISHED` rounds stay with local
+diagnosis or recovery.
+
+For an export failure, inspect `assembly-compiler.json` and the actual module
+input bound by `compiled-module.json`. The controller does not automatically
+retry the fragment. To isolate the conditional graph, use `ir.py check` with
+the selected round's `inputs/contract.json`, `inputs/plan.json` and
+`--proofs proofs.json`.
 
 Use `check_draft` for actual feedback and keep the saved candidate. The result
 identifies the candidate and failing layer; compiler errors precede long

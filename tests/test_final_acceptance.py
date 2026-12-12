@@ -102,28 +102,47 @@ class FinalAcceptanceTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,'Proof integrity failed'):final.proof_integrity(copy)
 
     def test_normal_controller_finishes_actual_native_assembly_without_a_final_model(self):
+        from types import SimpleNamespace
+        import inspection_evidence,pilot_common,run_graph
         source=self.normal.parent/'source';author=self.normal.parent/'author';out=self.root/'normal-controller/workflow'
         raw=ir.load(self.normal.parent/'interface-review/stage/accepted.json')
         def review(directory,*args,**kwargs):qualified_artifact(Path(directory)/'stage',raw)
-        def proof(case,frozen,destination,*args,**kwargs):
-            import run_graph
-            directory=Path(destination)/'proof-run';directory.mkdir()
-            cp,_=run_graph.package(Path(frozen['contract']),Path(frozen['plan']),directory)
-            ir.write(directory/'proofs.json',{'contract_sha256':ir.digest(cp),'plan_sha256':ir.digest(directory/'inputs/plan.json'),
-                'proofs':{'T001':'exact h_H001.symm','T002':'simpa only [Nat.add_zero] using h_T001.symm'}})
-            row={'status':'FRAGMENT_ASSEMBLED','concurrency':{'requested':1},'runner_wall_seconds':0}
-            ir.write(directory/'report.json',row);return row,directory
+        bodies=ir.load(self.normal/'proof-run/proofs.json')['proofs']
+        def actor(directory,contract,role,timeout,plan,step,*args,**kwargs):
+            return SimpleNamespace(execute=lambda:({'status':'ACCEPTED'},{'proof':bodies[step]}))
         with patch.object(full_workflow.interface_review,'run',side_effect=review) as preproof,\
-             patch.object(full_workflow,'prove_with_repair',side_effect=proof),\
+             patch.object(run_graph.pilot,'Stage',side_effect=actor) as workers,\
+             patch.object(ir,'check',wraps=ir.check) as checks,\
+             patch.object(pilot_common,'_run_lean',wraps=pilot_common._run_lean) as native,\
              patch.object(final,'proof_integrity',wraps=final.proof_integrity) as integrity,\
              patch.object(audit_b_review,'run',side_effect=AssertionError('Normal route must not dispatch B-final')),\
              patch.object(full_workflow.audit_b_mapping,'run',side_effect=AssertionError('No connection author needed')):
             result=full_workflow.from_interface('closed-addition',source,author,out,concurrency.serial_budget(),lambda *a,**k:None)
         self.assertEqual(preproof.call_count,1)
+        self.assertEqual(workers.call_count,2)
+        self.assertFalse(any(not c.kwargs.get('only') and not c.kwargs.get('types_only')
+                             for c in checks.call_args_list), 'Unexpected standalone fragment check')
+        files=[Path(c.args[0]).name for c in native.call_args_list]
+        self.assertEqual(sum(name.startswith('YuiProof') for name in files),1,files)
+        self.assertEqual(files.count('Audit.lean'),1,files)
+        selected=workflow.proof_run(out)
+        report=ir.load(selected/'report.json')
+        self.assertEqual(report['status'],'GRAPH_ASSEMBLY_PENDING')
+        self.assertIsNone(report['assembly'])
+        self.assertFalse((selected/'graph/assembly').exists())
+        self.assertEqual(ir.load(selected/'proofs.json')['proofs'],bodies)
         integrity.assert_called_once()
         self.assertEqual(result['status'],'WORKFLOW-PASSED')
         self.assertEqual(result['audit_b']['acceptance_basis'],'FROZEN_INTERFACE_SEMANTICS_INHERITED')
         self.assertFalse(result['audit_b']['final_semantic_model_called'])
+        evidence=ir.load(out/'audit-b/elaborated.json')
+        declarations=evidence['dependencies']['declarations']
+        by_name={row['name']:row for row in declarations}
+        self.assertIn('Translation.P',by_name['AuditBExport.P']['direct_constants'])
+        self.assertTrue(by_name['Translation.P']['project_owned'])
+        declarations.remove(by_name['Translation.P'])
+        with self.assertRaisesRegex(ValueError,'Missing project dependency declarations'):
+            inspection_evidence.validate(evidence)
 
     def test_connection_author_can_repair_internal_bodies_but_not_the_contract(self):
         import audit_b_mapping

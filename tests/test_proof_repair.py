@@ -179,6 +179,24 @@ class ProofRepairTests(unittest.TestCase):
         self.assertEqual(result['proofs'],{'T001':LIFT});self.assertIsNone(result['assembly'])
         self.assertEqual(check.call_count,2) # Types and the one completed node, no assembly.
 
+    def test_deferred_fragment_does_not_promote_failed_or_cancelled_local_work(self):
+        for cancel in (False, True):
+            execution=Mock(state={'run_id':'fixture'})
+            execution.cancelled.return_value=False
+            def checked(step, result, **kwargs):
+                if cancel and step=='T002':
+                    execution.cancelled.return_value=True
+            execution.target_checked.side_effect=checked
+            def check(*args, **kwargs):
+                self.assertTrue(kwargs.get('types_only') or kwargs.get('only'))
+                return {'exit_code':int(not cancel and kwargs.get('only')=='T002')}
+            with self.subTest(cancel=cancel),patch.object(ir,'check',side_effect=check):
+                result=scheduler.prove_graph(self.cpath,self.plan,lambda *_:{'proof':LIFT},
+                    max_workers=1,execution=execution,defer_fragment=True)
+                self.assertEqual(result['status'],'GRAPH_UNFINISHED')
+                self.assertIsNone(result['assembly'])
+                self.assertEqual(set(result['proofs']),{'T001','T002'} if cancel else {'T001'})
+
     def test_scheduler_preserves_other_running_workers_after_a_report(self):
         barrier=threading.Barrier(2)
         def worker(sid,packet):

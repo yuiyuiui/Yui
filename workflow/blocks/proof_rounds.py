@@ -1,6 +1,6 @@
 """Proof-graph states and owned retained-round selection inside translation.
 
-Locally complete rounds may enter assembly repair without compiler acceptance.
+Locally complete rounds may enter export or repair without compiler acceptance.
 The default path also serves unstarted/partial status and recovery callers;
 each such consumer retains its own evidence and readiness gate.
 """
@@ -9,7 +9,7 @@ import json
 from pathlib import Path
 
 
-COMPLETE = frozenset({'FRAGMENT_ASSEMBLED', 'GRAPH_ASSEMBLY_REPAIR_REQUIRED'})
+COMPLETE = frozenset({'GRAPH_ASSEMBLY_PENDING', 'FRAGMENT_ASSEMBLED', 'GRAPH_ASSEMBLY_REPAIR_REQUIRED'})
 PARTIAL = frozenset({'GRAPH_REPAIR_REQUIRED', 'GRAPH_UNFINISHED'})
 KNOWN = COMPLETE | PARTIAL
 ARTIFACTS = ('report.json', 'proofs.json', 'inputs/contract.json', 'inputs/plan.json')
@@ -33,10 +33,13 @@ def _need(ok, message):
         raise ValueError(message)
 
 
-def state_for(*, complete, accepted, repair_requested):
-    _need(all(type(v) is bool for v in (complete, accepted, repair_requested))
-          and (not accepted or complete) and not (complete and repair_requested),
+def state_for(*, complete, accepted, repair_requested, assembly_pending=False):
+    _need(all(type(v) is bool for v in (complete, accepted, repair_requested, assembly_pending))
+          and (not accepted or complete) and not (complete and repair_requested)
+          and (not assembly_pending or (complete and not accepted)),
           'Inconsistent proof-graph outcome')
+    if assembly_pending:
+        return 'GRAPH_ASSEMBLY_PENDING'
     if accepted:
         return 'FRAGMENT_ASSEMBLED'
     if repair_requested:
@@ -87,7 +90,7 @@ def selection(directory, selected, version):
     paths = _artifacts(selected)
     return {'version': version, 'directory': str(selected.relative_to(root)),
             'evidence': [{'path': str(path), 'sha256': _digest(path)} for path in paths],
-            'scope': 'Selected complete local proofs; the retained report records whether whole-file compilation still needs repair.'}
+            'scope': 'Selected complete local proofs. The retained report distinguishes pending, passed and failed fragment checks.'}
 
 
 def read(directory, version):

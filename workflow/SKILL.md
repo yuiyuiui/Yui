@@ -87,9 +87,13 @@ The standalone protocol CLI accepts a prepared job binding in `{"job":{"path":"â
 ## Maintenance
 
 The private [proof-round policy](blocks/proof_rounds.py) owns graph outcomes and
-retained-round reading. `FRAGMENT_ASSEMBLED` and
-`GRAPH_ASSEMBLY_REPAIR_REQUIRED` both contain complete local bodies and may
-enter assembly preparation; the latter keeps its failed whole-file status.
+retained-round reading. The automatic translation route records
+`GRAPH_ASSEMBLY_PENDING` when all local bodies are checked. Audit B compiles
+the connected proof as part of the export and then inspects the kernel evidence.
+Standalone graph runs still record `FRAGMENT_ASSEMBLED` on success or
+`GRAPH_ASSEMBLY_REPAIR_REQUIRED` on failure. All three complete rounds can
+supply bound inputs for assembly. Only `FRAGMENT_ASSEMBLED` records a passed
+fragment check. Keep the selected report unchanged through export and repair.
 `GRAPH_REPAIR_REQUIRED` and `GRAPH_UNFINISHED` expose only partial work for
 diagnosis or individually bound reuse. With no explicit selection the reader
 returns the default location, including before a report exists; each consumer

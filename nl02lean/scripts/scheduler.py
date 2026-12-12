@@ -14,7 +14,8 @@ import proof_repair
 import proof_round_policy as proof_rounds
 
 
-def prove_graph(cpath, plan, worker, *, max_workers=None, store=None, out=None, execution=None, _frozen_types=None):
+def prove_graph(cpath, plan, worker, *, max_workers=None, store=None, out=None, execution=None, _frozen_types=None,
+                defer_fragment=False):
     """worker(sid, packet) -> {proof: tactic body, ...disclosed metadata}.
 
     All proof ports must already be frozen. Dependency edges are discharged
@@ -174,9 +175,12 @@ def prove_graph(cpath, plan, worker, *, max_workers=None, store=None, out=None, 
     requests={j['step']:j['repair_request'] for j in jobs if j.get('repair_request')}
     if requests:complete=False
     if execution:execution.update(phase='assembly' if complete else 'proof-diagnosis' if requests else 'proof-unfinished')
-    assembly = ir.check(cpath, plan, proofs, out=out/'assembly' if out else None) if complete else None
-    accepted = complete and ir.native_succeeded(assembly)
-    report = {'status': proof_rounds.state_for(complete=complete, accepted=accepted, repair_requested=bool(requests)),
+    assembly = None
+    if complete and not defer_fragment:
+        assembly = ir.check(cpath, plan, proofs, out=out/'assembly' if out else None)
+    status = proof_rounds.state_for(complete=complete, accepted=assembly is not None and ir.native_succeeded(assembly),
+                                    repair_requested=bool(requests), assembly_pending=complete and defer_fragment)
+    report = {'status': status,
               'repair_requests':requests,
               'contract_sha256': initial_contract, 'plan_digest': initial_plan,
               'max_workers': max_workers, 'mathematical_nodes': len(nodes),

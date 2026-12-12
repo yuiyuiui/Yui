@@ -160,6 +160,8 @@ disabled by default and optional when enabled.
 - `IR-STRUCTURE-PASSED`: explicit format, binding and graph checks only.
 - `IR-TYPES-CHECKED`: Lean elaborated all local proposition types.
 - `LOCAL-PROOF-CHECKED`: a named conditional T proof compiled.
+- `GRAPH_ASSEMBLY_PENDING` records complete local proofs awaiting export.
+  The automatic workflow checks the connected graph during Audit B assembly.
 - `FRAGMENT-ASSEMBLED`: all local proofs and the fixed P compiled together,
   with only the reported fragment premises and kernel foundation axioms.
 - `SEMANTIC-REVIEWED`: the named reviewer inspected target/input/route

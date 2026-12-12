@@ -7,10 +7,12 @@ import unittest
 from unittest.mock import patch
 
 import audit_b_mapping
+import basis_defect
 import case_status
 import concurrency
 import full_workflow
 import ir
+import proof_reuse
 import run_graph
 import shared_lemmas
 import workflow
@@ -25,35 +27,94 @@ class ProofRoundNative(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
-    def test_actual_failed_graph_reaches_connection_repair_and_final_acceptance(self):
-        out = frozen_case(self.root / 'case')
-        frozen = workflow.bound(out)
-        prior = out / 'seed-local-bodies'
-        (out / 'proof-run').rename(prior)
+    def seed(self):
+        out = frozen_case(self.root / 'seed')
+        prior = out / 'proof-run'
         report = ir.load(prior / 'report.json')
         report.update(contract_sha256=ir.digest(prior / 'inputs/contract.json'),
                       plan_digest=shared_lemmas.hashed(ir.load(prior / 'inputs/plan.json')))
         ir.write(prior / 'report.json', report)
+        return out, prior
+
+    def test_pending_export_failure_routes_to_repair_without_a_fragment_retry(self):
+        seed, prior = self.seed()
+        source = seed.parent / 'source'
+        out = self.root / 'nl0-to-lean/0001/workflow'
+        reviewed = ir.load(seed.parent / 'interface-review/stage/accepted.json')
+        bodies = ir.load(prior / 'proofs.json')['proofs']
+        render = ir.render
+
+        def broken_connection(cpath, plan, proofs=None, only=None, types_only=False, **kwargs):
+            text = render(cpath, plan, proofs, only, types_only, **kwargs)
+            if not only and not types_only and proofs == bodies:
+                # Break only the initial terminal connection. Both isolated bodies are valid.
+                return text.replace('  exact h_T002\n', '  exact h_T001\n')
+            return text
+
+        def repair(directory, *args, **kwargs):
+            selected = workflow.proof_run(out)
+            report = ir.load(selected / 'report.json')
+            self.assertEqual(report['status'], 'GRAPH_ASSEMBLY_PENDING')
+            self.assertIsNone(report['assembly'])
+            self.assertFalse(workflow.proof_rounds.compiler_accepted(report['status']))
+            self.assertEqual(basis_defect.previous_program(out / 'audit-b', self.root)[0], str(selected))
+            candidate = proof_reuse.candidate(selected, selected / 'inputs/contract.json',
+                                              ir.load(selected / 'inputs/plan.json'), 'T001')
+            self.assertEqual(candidate['body'], bodies['T001'])
+            status = case_status.project(source, workflow=out)
+            self.assertEqual(status['gates']['lean_assembly'], report['status'])
+            self.assertFalse(status['full_acceptance'])
+            initial = out / 'audit-b'
+            self.assertIn('SOURCE_FACING_ASSEMBLY_FAILED', ir.load(initial / 'mechanical.json')['errors'])
+            self.assertNotEqual(ir.load(initial / 'assembly-compiler.json')['exit_code'], 0)
+            with self.assertRaises(ValueError):
+                workflow.finish(out, machine=True)
+            self.assertFalse((out / 'report.json').exists())
+            mapping = ir.load(directory / 'inputs/mapping.json')
+            mapping['proof_patches'] = {'T002': 'have h := h_T001.symm\nsimpa only [Nat.add_zero] using h'}
+            result = audit_b_mapping.MappingContract(directory)(mapping)
+            self.assertEqual(result['status'], 'AUDIT-B-MECHANICAL-PASSED')
+            qualified_artifact(directory / 'stage', mapping)
+
+        def review(directory, *args, **kwargs):
+            qualified_artifact(directory / 'stage', reviewed)
+
+        with patch.object(full_workflow.interface_review, 'run', side_effect=review), \
+                patch.object(run_graph.pilot, 'Stage', side_effect=AssertionError('Do not redispatch proof authors')), \
+                patch.object(ir, 'render', side_effect=broken_connection), \
+                patch.object(ir, 'check', wraps=ir.check) as checks, \
+                patch.object(audit_b_mapping, 'run', side_effect=repair) as connection:
+            result = full_workflow.from_interface('closed-addition', source, seed.parent / 'author', out,
+                concurrency.serial_budget(), lambda *a, **k: None, prior_run=prior)
+        connection.assert_called_once()
+        self.assertFalse(any(not c.kwargs.get('only') and not c.kwargs.get('types_only')
+                             for c in checks.call_args_list))
+        self.assertEqual(result['status'], 'WORKFLOW-PASSED')
+        self.assertTrue((out / 'audit-b.initial-pending/assembly-compiler.json').is_file())
+        self.assertEqual(case_status.project(source, workflow=out)['gates']['lean_assembly'], 'ASSEMBLY-PASSED')
+
+    def test_actual_failed_graph_reaches_connection_repair_and_final_acceptance(self):
+        out, prior = self.seed()
+        frozen = workflow.bound(out)
+        selected = out / 'proof-repairs/0002'
         render = ir.render
 
         def generated_failure(cpath, plan, proofs=None, only=None, types_only=False, *, body_locations=None):
             text = render(cpath, plan, proofs, only, types_only, body_locations=body_locations)
             if proofs and only is None and not types_only:
-                # A deterministic generator fault: locals still really compile,
-                # while Lean rejects both actual whole-file verification calls.
+                # The standalone entry still runs and records a real failing fragment check.
                 text += '\nexample : False := by trivial\n'
             return text
 
         with patch.object(ir, 'render', side_effect=generated_failure), \
                 patch.object(run_graph.pilot, 'Stage', side_effect=AssertionError('Freshly recheck retained bodies; no model call')):
-            result, selected = full_workflow.prove_with_repair('closed-addition', frozen, out,
-                out.parent / 'author', concurrency.serial_budget(),
-                concurrency.Budget(concurrency.resolve(1), role='proof'), lambda *a, **k: None,
-                prior_run=prior)
+            result = run_graph.run(frozen['contract'], frozen['plan'], selected, max_concurrency=1,
+                                   prior_run=prior, _frozen_types=frozen['types_check'])
+        workflow.select_proof_run(out, selected)
         self.assertEqual(result['status'], 'GRAPH_ASSEMBLY_REPAIR_REQUIRED', result)
         self.assertTrue(all(job['status'] == 'LOCAL_PROOFS_CHECKED' for job in result['jobs']))
         self.assertTrue(all(job['verification']['exit_code'] == 0 for job in result['jobs']))
-        self.assertNotEqual(result['assembly']['exit_code'], 0)
+        self.assertEqual(ir.load(selected / 'graph/assembly/result.json'), result['assembly'])
         self.assertNotEqual(result['assembly']['exit_code'], 0)
         self.assertEqual(result['worker_calls'], 0)
         recorded_tools = ir.load(selected / 'configuration.json')['script_sha256']

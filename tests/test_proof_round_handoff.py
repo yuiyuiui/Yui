@@ -21,6 +21,10 @@ import workflow
 from lean_fixtures import LIFT, SUP, shared_fixture
 
 
+COMPLETE_ROUNDS = ('FRAGMENT_ASSEMBLED', 'GRAPH_ASSEMBLY_REPAIR_REQUIRED', 'GRAPH_ASSEMBLY_PENDING')
+KNOWN_ROUNDS = COMPLETE_ROUNDS + ('GRAPH_REPAIR_REQUIRED', 'GRAPH_UNFINISHED')
+
+
 class ProofRoundHandoff(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix='yui-round-handoff-')
@@ -71,6 +75,17 @@ class ProofRoundHandoff(unittest.TestCase):
         self.assertEqual(self.select(root, selected), selected)
         self.assertEqual(workflow.proof_run(root), selected)
 
+    def test_pending_assembly_requires_complete_local_work_and_grants_no_compiler_acceptance(self):
+        rounds = workflow.proof_rounds
+        status = rounds.state_for(complete=True, accepted=False, repair_requested=False, assembly_pending=True)
+        self.assertEqual(status, 'GRAPH_ASSEMBLY_PENDING')
+        self.assertTrue(rounds.locally_complete(status))
+        self.assertFalse(rounds.compiler_accepted(status))
+        self.assertTrue(rounds.retains_bodies(status))
+        for complete, accepted, repair in ((False, False, False), (True, True, False), (False, False, True)):
+            with self.subTest(complete=complete, accepted=accepted, repair=repair), self.assertRaises(ValueError):
+                rounds.state_for(complete=complete, accepted=accepted, repair_requested=repair, assembly_pending=True)
+
     def test_selected_assembly_failure_reaches_the_real_reader_without_promotion(self):
         root, selected = self.retained('GRAPH_ASSEMBLY_REPAIR_REQUIRED')
         before = (selected / 'report.json').read_bytes()
@@ -93,8 +108,7 @@ class ProofRoundHandoff(unittest.TestCase):
                 self.assertFalse((root / 'proof-selection.json').exists())
 
     def test_default_resolution_preserves_status_and_partial_recovery_access(self):
-        for status in ('FRAGMENT_ASSEMBLED', 'GRAPH_ASSEMBLY_REPAIR_REQUIRED',
-                       'GRAPH_REPAIR_REQUIRED', 'GRAPH_UNFINISHED'):
+        for status in KNOWN_ROUNDS:
             with self.subTest(status=status):
                 root, selected = self.retained(status, name='proof-run')
                 self.assertEqual(workflow.proof_run(root), selected)
@@ -119,11 +133,12 @@ class ProofRoundHandoff(unittest.TestCase):
             self.assertFalse((root / 'proof-selection.json').exists())
 
     def test_missing_proof_bundle_does_not_publish_a_selection(self):
-        root, selected = self.retained('GRAPH_ASSEMBLY_REPAIR_REQUIRED')
-        (selected / 'proofs.json').unlink()
-        with self.assertRaises((ValueError, OSError)):
-            self.select(root, selected)
-        self.assertFalse((root / 'proof-selection.json').exists())
+        for status in COMPLETE_ROUNDS:
+            root, selected = self.retained(status)
+            (selected / 'proofs.json').unlink()
+            with self.subTest(status=status), self.assertRaises((ValueError, OSError)):
+                self.select(root, selected)
+            self.assertFalse((root / 'proof-selection.json').exists())
 
     def test_foreign_or_self_selection_is_rejected_without_writing(self):
         root, selected = self.retained('FRAGMENT_ASSEMBLED')
@@ -197,7 +212,7 @@ class ProofRoundHandoff(unittest.TestCase):
         self.assertEqual(result.stdout.strip(), str(selected))
 
     def test_real_audit_preparation_receives_the_selected_complete_round(self):
-        for status in ('FRAGMENT_ASSEMBLED', 'GRAPH_ASSEMBLY_REPAIR_REQUIRED'):
+        for status in COMPLETE_ROUNDS:
             root, selected = self.retained(status)
             self.frozen.update(authority={'fixture': 'Unrelated theorem authority.'})
             self.select(root, selected)
@@ -229,27 +244,26 @@ class ProofRoundHandoff(unittest.TestCase):
                 audit_b_mapping.prepare(root, root / 'mapping')
             self.assertFalse((root / 'mapping').exists())
 
-    def test_all_four_graph_statuses_can_supply_bound_candidates_for_fresh_local_recheck(self):
-        for status in ('FRAGMENT_ASSEMBLED', 'GRAPH_ASSEMBLY_REPAIR_REQUIRED',
-                       'GRAPH_REPAIR_REQUIRED', 'GRAPH_UNFINISHED'):
+    def test_known_graph_statuses_can_supply_bound_candidates_for_fresh_local_recheck(self):
+        for status in KNOWN_ROUNDS:
             root, selected = self.retained(status)
             with self.subTest(status=status):
                 result = proof_reuse.candidate(selected, self.contract, self.plan, 'T001')
                 self.assertEqual(result['body'], LIFT)
                 self.assertIn('requires current native recheck', result['scope'])
 
-    def test_repairable_round_cannot_reuse_a_stale_complete_bundle(self):
-        root, selected = self.retained('GRAPH_ASSEMBLY_REPAIR_REQUIRED')
-        path = selected / 'proofs.json'
-        value = ir.load(path)
-        value['plan_sha256'] = '0' * 64
-        ir.write(path, value)
-        with self.assertRaisesRegex(ValueError, 'Stale prior proof-run evidence'):
-            proof_reuse.candidate(selected, self.contract, self.plan, 'T001')
+    def test_complete_round_cannot_reuse_a_stale_bundle(self):
+        for status in COMPLETE_ROUNDS:
+            root, selected = self.retained(status)
+            path = selected / 'proofs.json'
+            value = ir.load(path)
+            value['plan_sha256'] = '0' * 64
+            ir.write(path, value)
+            with self.subTest(status=status), self.assertRaisesRegex(ValueError, 'Stale prior proof-run evidence'):
+                proof_reuse.candidate(selected, self.contract, self.plan, 'T001')
 
     def test_basis_revision_retains_each_known_status_with_actual_local_bodies(self):
-        for status in ('FRAGMENT_ASSEMBLED', 'GRAPH_ASSEMBLY_REPAIR_REQUIRED',
-                       'GRAPH_REPAIR_REQUIRED', 'GRAPH_UNFINISHED'):
+        for status in KNOWN_ROUNDS:
             base = self.root / status
             scope = base / 'nl0-to-lean/0001/workflow'
             root, selected = self.retained(status, root=scope, name='proof-run')
