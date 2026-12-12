@@ -93,16 +93,18 @@ def native_succeeded(result):
 
 
 def run_lean(file: Path, work: Path, *, extra: list[Path] = (), sandbox: bool = True,
-             output: Path | None = None, timeout: float | None = None, module_root: Path | None = None) -> dict:
+             output: Path | None = None, timeout: float | None = None, module_root: Path | None = None,
+             jobs: int | None = 1) -> dict:
+    """Use one worker unless the caller explicitly leaves thread selection to Lean."""
     import lean_timeout_policy
     from staging_storage import reserve, NATIVE_RESERVE
     with reserve(work, NATIVE_RESERVE):
         limit, stage_limited = lean_timeout_policy.allowance(timeout)
         return _run_lean(file, work, extra=extra, sandbox=sandbox, output=output,
-                         timeout=limit, stage_limited=stage_limited, module_root=module_root)
+                         timeout=limit, stage_limited=stage_limited, module_root=module_root, jobs=jobs)
 
 
-def _run_lean(file, work, *, extra, sandbox, output, timeout, stage_limited, module_root=None):
+def _run_lean(file, work, *, extra, sandbox, output, timeout, stage_limited, module_root=None, jobs=1):
     import lean_libraries
     import native_workspace
     native_workspace.record(work, confirmed=True, phase='not-started')
@@ -114,8 +116,9 @@ def _run_lean(file, work, *, extra, sandbox, output, timeout, stage_limited, mod
     library_paths=[str(Path(row['root'])/'lib') for row in libraries]
     for name in ['home', 'tmp', 'output']:
         (work / name).mkdir(parents=True, exist_ok=True)
-    cmd = [str(Path(lock['lean']['local_path']) / 'bin/lean'), '-R', str(module_root or file.parent), '-j', '1',
-           '-DmaxHeartbeats='+str(heartbeats)]
+    cmd = [str(Path(lock['lean']['local_path']) / 'bin/lean'), '-R', str(module_root or file.parent)]
+    if jobs is not None: cmd += ['-j', str(jobs)]
+    cmd += ['-DmaxHeartbeats='+str(heartbeats)]
     if output: cmd += ['-o', str(output)]
     cmd += [str(file)]
     if sandbox:
@@ -198,6 +201,8 @@ def _run_lean(file, work, *, extra, sandbox, output, timeout, stage_limited, mod
                         result.update(timed_out=True,error_kind=kind,timeout_seconds=timeout,timeout_scope=scope)
                     break
         result['native_limits'] = {'timeout_seconds': timeout, 'max_heartbeats': heartbeats}
+        if jobs is None:
+            result['native_limits']['thread_selection'] = 'lean-native-default'
         result['selected_environment'] = {'lean_version':lock['lean']['version_number'],
             'lean_binary_sha256':lock['lean']['binary_sha256'],'mathlib_commit':lock['mathlib']['rev'],
             'dependency_manifest_sha256':lock['mathlib']['manifest_sha256']}

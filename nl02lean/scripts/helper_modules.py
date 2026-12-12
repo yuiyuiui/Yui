@@ -13,9 +13,10 @@ import runtime_config
 VERSION = 'yui-helper-module-1'
 ALLOWED = {'propext', 'Classical.choice', 'Quot.sound'}
 PROOF_MODULE_VERSION = 'yui-compiled-proof-1'
+PROOF_MODULE_JOBS = None  # Omit -j only for the standalone YuiProof export.
 
 
-def proof_module_spec(source, checks):
+def proof_module_spec(source, checks, *, retained_name=None):
     """Keep expected expressions in their original private/notation context."""
     import lean_libraries
     import lean_environment
@@ -34,15 +35,21 @@ def proof_module_spec(source, checks):
         'dependencies':runtime_config.load_lock()['dependencies'], 'libraries':lean_libraries.identity(),
         'tools':{Path(p).name:ir.digest(p) for p in
             (__file__, ir.__file__, pilot_common.__file__)},
-        'options':{'jobs':1, 'max_heartbeats':runtime_config.native_heartbeats()}}
+        'options':{'jobs':PROOF_MODULE_JOBS, 'max_heartbeats':runtime_config.native_heartbeats()}}
     name = 'YuiProof'+local_helpers.digest(identity)
+    if retained_name is not None and retained_name != name:
+        # Older links encode the single-job policy only in the module digest.
+        # Reconstruct that exact identity without relaxing any other binding.
+        identity['options']['jobs'] = 1
+        name = 'YuiProof'+local_helpers.digest(identity)
+        ir.need(name == retained_name, 'Changed compiled proof module identity')
     return name, body, converted, identity
 
 
 def verify_proof_module(path, source, checks):
     path = Path(path)
     row = ir.load(path)
-    name, body, converted, identity = proof_module_spec(source, checks)
+    name, body, converted, identity = proof_module_spec(source, checks, retained_name=row.get('name'))
     ir.need(row.get('identity') == json.loads(json.dumps(identity)) and row.get('name') == name
             and row.get('compiled_only') is True and ir.native_succeeded(row.get('native', {})),
             'Changed or incomplete compiled proof module')
@@ -86,11 +93,13 @@ def compile_proof_module(source, checks, out, work):
         write(Path(out)/'compiled-module.json', link)
         if reused:
             row = verify_proof_module(receipt, source, checks)
+            ir.need(row['name'] == name, 'Cached proof module differs from the requested compilation')
             for filename in row['artifacts']:shutil.copyfile(cache/filename, target/filename)
             native = dict(row['native'])
         else:
             file = target/(name+'.lean');file.write_text(body)
-            native = ir.run_lean(file, Path(work), output=file.with_suffix('.olean'))
+            native = ir.run_lean(file, Path(work), output=file.with_suffix('.olean'),
+                                 jobs=identity['options']['jobs'])
             if ir.native_succeeded(native):
                 artifacts = {}
                 for suffix in ('.lean', '.olean', '.olean.private', '.olean.server', '.ilean'):
@@ -117,7 +126,8 @@ def compiled_input(out):
     link = ir.load(out/'compiled-module.json')
     ir.need(link.get('schema')==PROOF_MODULE_VERSION, 'Unknown compiled proof input')
     verify_bindings([link['source']])
-    name,body,converted,_=proof_module_spec((out/'Proof.lean').read_text(),link['logical_checks'])
+    name,body,converted,_=proof_module_spec((out/'Proof.lean').read_text(),link['logical_checks'],
+                                          retained_name=link['name'])
     file=Path(link['source']['path'])
     ir.need(name==link['name'] and file.name==name+'.lean' and file.read_text()==body
             and link['checks']==json.loads(json.dumps(converted)), 'Changed actual assembly input')

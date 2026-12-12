@@ -3,6 +3,7 @@ import harness_support
 import copy
 from pathlib import Path
 import shutil
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -162,10 +163,17 @@ class CompiledProofTests(unittest.TestCase):
     def tearDown(self):self.temp.cleanup()
 
     def test_cold_hot_exact_source_and_companion_corruption(self):
-        with patch.object(ir,'run_lean',wraps=ir.run_lean) as native:
+        with patch.object(ir,'run_lean',wraps=ir.run_lean) as native, \
+                patch.object(subprocess,'Popen',wraps=subprocess.Popen) as launch:
             first,link=helper_modules.compile_proof_module(self.source,self.checks,self.out,self.work)
             self.assertEqual(first['exit_code'],0,first)
             self.assertFalse(link['reused'])
+            commands=[c.args[0] for c in launch.call_args_list if c.args and
+                      str(c.args[0][-1]).endswith(link['name']+'.lean')]
+            self.assertEqual(len(commands),1)
+            self.assertNotIn('-j',commands[0])
+            self.assertIn('-o',commands[0])
+            self.assertEqual(first['native_limits']['thread_selection'],'lean-native-default')
             again,reused=helper_modules.compile_proof_module(self.source,self.checks,self.out,self.work)
             self.assertEqual(native.call_count,1)
             self.assertTrue(reused['reused']);self.assertTrue(ir.native_succeeded(again))
@@ -174,6 +182,7 @@ class CompiledProofTests(unittest.TestCase):
             self.assertEqual(third['exit_code'],0,third)
             self.assertNotEqual(new['name'],link['name']);self.assertEqual(native.call_count,2)
         path=Path(reused['receipt']['path']);row=ir.load(path)
+        self.assertIsNone(row['identity']['options']['jobs'])
         for filename in row['artifacts']:
             file=path.parent/filename;raw=file.read_bytes()
             try:
@@ -187,6 +196,20 @@ class CompiledProofTests(unittest.TestCase):
         self.assertNotEqual(name,helper_modules.proof_module_spec(self.source,changed_checks)[0])
         with patch('runtime_config.native_heartbeats',return_value=123):
             self.assertNotEqual(name,helper_modules.proof_module_spec(self.source,self.checks)[0])
+
+    def test_single_job_receipt_remains_readable_but_is_not_a_default_thread_cache_hit(self):
+        (self.out/'Proof.lean').write_text(self.source)
+        with patch.object(helper_modules,'PROOF_MODULE_JOBS',1):
+            _,old=helper_modules.compile_proof_module(self.source,self.checks,self.out,self.work)
+        receipt=Path(old['receipt']['path'])
+        self.assertEqual(ir.load(receipt)['identity']['options']['jobs'],1)
+        self.assertEqual(helper_modules.bound_proof_module(self.out)['name'],old['name'])
+        _,current=helper_modules.compile_proof_module(self.source,self.checks,self.out,self.work)
+        self.assertNotEqual(old['name'],current['name'])
+        self.assertFalse(current['reused'])
+        self.assertEqual(helper_modules.bound_proof_module(self.out)['name'],current['name'])
+        with self.assertRaises(ir.Invalid):
+            helper_modules.verify_proof_module(receipt,self.source+'-- changed\n',self.checks)
 
     def test_imported_cached_project_axiom_is_still_rejected_and_private_context_is_preserved(self):
         import inspection_evidence,basis_native
