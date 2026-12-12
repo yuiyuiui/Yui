@@ -66,6 +66,10 @@ def verify_proof_module(path, source, checks):
     return row
 
 
+def proof_module_cache(out, name, recorder):
+    return (recorder.root if recorder else Path(out))/'compiled-proofs'/name
+
+
 def compile_proof_module(source, checks, out, work):
     """Case-owned reuse only. Compilation alone never grants Audit B acceptance."""
     import shutil
@@ -74,8 +78,7 @@ def compile_proof_module(source, checks, out, work):
     recorder, task = current()
     if recorder:recorder.check(task)
     name, body, converted, identity = proof_module_spec(source, checks)
-    root = recorder.root if recorder else Path(out)
-    cache = root/'compiled-proofs'/name
+    cache = proof_module_cache(out, name, recorder)
     cache.mkdir(parents=True, exist_ok=True)
     ir.need(not cache.is_symlink(), 'Compiled proof cache cannot be a symbolic link')
     receipt = cache/'module.json'

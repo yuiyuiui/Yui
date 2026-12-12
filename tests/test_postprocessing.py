@@ -10,8 +10,16 @@ import unittest
 from unittest.mock import patch
 
 import audit_b_mapping as mapping
+import pilot_common
 
 from audit_b_fixtures import fixture
+from final_acceptance_fixtures import frozen_case
+
+
+def export_timeout(limit):
+    return dict(exit_code=124,stdout='YuiProof.lean:24:3: expensive declaration',stderr='original stderr',
+        wall_seconds=limit,timed_out=True,error_kind='LEAN_TIMEOUT',timeout_scope='native_call',
+        timeout_seconds=limit,native_limits={'timeout_seconds':limit})
 
 
 class PostprocessingTests(unittest.TestCase):
@@ -20,6 +28,125 @@ class PostprocessingTests(unittest.TestCase):
         self.root=Path(self.temp.name)
 
     def tearDown(self):self.temp.cleanup()
+
+    def connection(self):
+        workflow=frozen_case(self.root/'case')
+        mapping.workflow.prepare_audit(workflow)
+        audit=workflow/'audit-b'
+        result=mapping.audit_b.build(audit,frozen_contract=mapping.workflow.bound(workflow)['contract'])
+        self.assertEqual(result['status'],'AUDIT-B-MECHANICAL-FAILED')
+        out=self.root/'author'
+        mapping.prepare(workflow,out)
+        stage=mapping.AssemblyStage(out/'stage',(out/'prompt.txt').read_text(),phase='audit-b-assembly',
+            inputs=out/'inputs/inputs.json',library=False,validator=mapping.MappingContract(out))
+        self.addCleanup(shutil.rmtree,stage.work)
+        return stage,mapping.ir.load(out/'inputs/mapping.json')
+
+    def test_initial_export_timeout_blocks_wording_only_checks_until_proof_changes(self):
+        actual=pilot_common._run_lean
+        exports=[];inspections=[]
+        def controlled(file,work,**options):
+            if file.name.startswith('YuiProof'):
+                exports.append(file.name)
+                if len(exports)==1:return export_timeout(options['timeout'])
+            if file.name=='Audit.lean':inspections.append(file.name)
+            return actual(file,work,**options)
+        with patch.object(pilot_common,'_run_lean',side_effect=controlled) as native:
+            stage,value=self.connection()
+            initial=stage.dispatch('read_task_input',{'id':'initial-feedback.json','start':1,'end':100})
+            self.assertIn('LEAN_TIMEOUT',initial['text'])
+            self.assertIn('YuiProof.lean:24:3',initial['text'])
+            self.assertIn('1800',initial['text'])
+            def page(kind):
+                return stage.dispatch('read_assembly_feedback',{'candidate':0,'kind':kind,'start':1,'end':250})
+            self.assertIn('YuiExpected',page('assembly_inputs')['text'])
+            self.assertIn('original stderr',page('assembly_stderr')['text'])
+            self.assertFalse(page('../../outside')['accepted'])
+            count=native.call_count
+            value['entries']['P']['correspondence']['explanation']='The same target by the same direct encoding.'
+            blocked=stage.dispatch('check_draft',{'artifact':value})
+            self.assertEqual(len(exports),1,exports)
+            self.assertFalse(blocked['accepted'])
+            self.assertIn('1800',blocked['error'])
+            self.assertIn('original stderr',blocked['error'])
+            self.assertIn('candidate=0',blocked['error'])
+            self.assertFalse(stage.dispatch('submit_artifact',{'artifact_json':json.dumps(value)})['accepted'])
+            self.assertEqual((len(exports),len(inspections)),(1,0))
+            self.assertEqual(native.call_count,count)
+            for n in ('0001','0002'):
+                self.assertIsNone(mapping.ir.load(stage.validator.out/'feedback'/f'{n}.json')['native_candidate'])
+                self.assertFalse((stage.validator.out/'candidates'/n/'assembly-compiler.json').exists())
+            self.assertIsNone(stage.accepted)
+            self.assertFalse((stage.validator.out/'accepted-mapping-path.json').exists())
+            value['proof_patches']={'T002':'have h := h_T001.symm\nsimpa only [Nat.add_zero] using h'}
+            accepted=stage.dispatch('submit_draft',{'artifact':value})
+            self.assertTrue(accepted['stage_complete'],accepted)
+            self.assertEqual(accepted['validation']['status'],'AUDIT-B-MECHANICAL-PASSED')
+            self.assertEqual((len(exports),len(set(exports)),len(inspections)),(2,2,1))
+
+    def test_candidate_timeout_uses_the_module_and_effective_whole_file_limit(self):
+        import runtime_config
+        validator,value,frozen=self.prepared()
+        attempts=[]
+        def timeout(file,work,**options):
+            attempts.append((file.name,options['timeout']))
+            return export_timeout(options['timeout'])
+        with patch.object(mapping.workflow,'bound',return_value=frozen), \
+                patch.object(mapping.ir,'check',return_value={'exit_code':0}), \
+                patch.object(pilot_common,'_run_lean',side_effect=timeout):
+            with self.assertRaisesRegex(ValueError,'Proof integrity failed'):validator(value)
+            # A longer stage budget leaves the same 1800-second native cap in force.
+            with mapping.lean_timeout_policy.stage_scope(SimpleNamespace(started=None,timeout=5400)):
+                with self.assertRaisesRegex(ValueError,'Candidate 1 timed out'):validator(value)
+            self.assertEqual(len(attempts),1)
+            with patch.object(runtime_config,'configured_timeout',return_value=2400):
+                with self.assertRaisesRegex(ValueError,'Proof integrity failed'):validator(value)
+            self.assertEqual(attempts,[(attempts[0][0],1800),(attempts[0][0],2400)])
+            with self.assertRaisesRegex(ValueError,'Candidate 1 timed out'):validator(value)
+            value['library_terms']['M001']='simpa using Nat.add_comm a b'
+            with self.assertRaisesRegex(ValueError,'Proof integrity failed'):validator(value)
+            self.assertNotEqual(attempts[0][0],attempts[-1][0])
+            with patch.object(mapping.helper_modules,'PROOF_MODULE_JOBS',1):
+                with self.assertRaisesRegex(ValueError,'Proof integrity failed'):validator(value)
+            self.assertNotEqual(attempts[-1][0],attempts[-2][0])
+            self.assertEqual(len(attempts),4)
+
+    def test_other_failures_do_not_suppress_the_next_export(self):
+        validator,value,frozen=self.prepared()
+        failures=[dict(exit_code=1,stdout='error: unknown identifier',stderr='',wall_seconds=1),
+                  dict(export_timeout(1800),error_kind='STAGE_DEADLINE',timeout_scope='stage'),
+                  dict(export_timeout(1800),error_kind='CASE_DEADLINE',timeout_scope='whole_case'),
+                  dict(export_timeout(1800),cancelled=True),export_timeout(1800)]
+        with patch.object(mapping.workflow,'bound',return_value=frozen), \
+                patch.object(mapping.ir,'check',return_value={'exit_code':0}), \
+                patch.object(pilot_common,'_run_lean',side_effect=failures) as native:
+            for _ in failures:
+                with self.assertRaisesRegex(ValueError,'Proof integrity failed'):validator(value)
+            with self.assertRaisesRegex(ValueError,'Candidate 5 timed out'):validator(value)
+            self.assertEqual(native.call_count,len(failures))
+
+    def test_successful_module_from_an_independent_retry_still_requires_inspection(self):
+        import execution_state
+        validator,value,frozen=self.prepared()
+        recorder=execution_state.Recorder(self.root/'run','export',mapping.concurrency.resolve(1))
+        self.addCleanup(recorder.close,'CONTROL_FINISHED')
+        with execution_state.activate(recorder),patch.object(mapping.workflow,'bound',return_value=frozen), \
+                patch.object(mapping.ir,'check',return_value={'exit_code':0}):
+            with patch.object(pilot_common,'_run_lean',return_value=export_timeout(1800)):
+                with self.assertRaisesRegex(ValueError,'Proof integrity failed'):validator(value)
+            audit=self.root/'workflow/audit-b'
+            mapping.ir.write(audit/'mapping.json',value)
+            independent=mapping.audit_b.build(audit,frozen_contract=frozen['contract'])
+            self.assertEqual(independent['status'],'AUDIT-B-MECHANICAL-PASSED')
+            with patch.object(pilot_common,'_run_lean',return_value=export_timeout(1800)) as inspection:
+                with self.assertRaisesRegex(ValueError,'Proof integrity failed'):validator(value)
+            self.assertEqual([c.args[0].name for c in inspection.call_args_list],['Audit.lean'])
+            candidate=validator.out/'candidates/0002'
+            self.assertEqual(mapping.native_feedback(candidate,2)['input_kind'],'audit_source')
+            with patch.object(pilot_common,'_run_lean',wraps=pilot_common._run_lean) as native:
+                self.assertEqual(validator(value)['status'],'AUDIT-B-MECHANICAL-PASSED')
+            self.assertEqual([c.args[0].name for c in native.call_args_list],['Audit.lean'])
+            self.assertTrue(mapping.ir.load(validator.out/'candidates/0003/compiled-module.json')['reused'])
 
     def test_error_tail_is_visible_ahead_of_printed_signatures(self):
         candidate=self.root/'candidate';candidate.mkdir()

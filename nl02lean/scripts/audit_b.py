@@ -358,7 +358,7 @@ def frozen_endpoints(c, inventory):
     return result
 
 
-def build(out, *, frozen_contract=None):
+def build(out, *, frozen_contract=None, before_export=None):
     start = time.monotonic()
     manifest = bound_inputs(out)
     ir.need(not (out/'mechanical.json').exists(),'preserve the old audit; build in a new audit directory')
@@ -372,6 +372,8 @@ def build(out, *, frozen_contract=None):
     checks += [('__frozen__'+sid,selector,typ) for sid,(selector,typ) in frozen_endpoints(frozen,inventory).items()]
     rows = [(*row, lean_names.parts(row[1][5:]) if row[1].startswith('decl:') else []) for row in checks]
     formal = ir.render(cpath,plan,proofs)
+    if before_export is not None:
+        before_export(out, assembly.proof_source(c, mapping, formal), rows)
     local = {sid:ir.check(cpath,plan,{sid:proofs[sid]},only=sid) for sid in ir.validate(cpath,plan)[2]}
     from native_workspace import temporary
     with temporary('audit-b-build-',logs=out/'native-workspaces') as work:

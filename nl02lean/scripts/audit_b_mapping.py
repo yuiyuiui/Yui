@@ -15,8 +15,11 @@ sys.path.insert(0,str(CORE/'nl0/scripts'))
 sys.path.insert(0,str(CORE/'nl02lean/scripts'))
 import ir
 import audit_b
+import helper_modules
+import lean_timeout_policy
 import workflow
 import concurrency
+from execution_state import current
 from clean_stage import ArtifactStage, read_page
 import model_pilot as pilot
 
@@ -36,6 +39,11 @@ library application or diagnostic issues are local implementation work.
 Preserve your draft and use the exact candidate number in feedback. The
 read_assembly_feedback tool pages your own generated source and complete
 compiler/mechanical records; do not stop merely because a short excerpt ends.
+When initial-feedback.json is present, read it first. Candidate 0 is the
+automatic build. Use its input_kind with read_assembly_feedback to inspect
+the exact lines reported by Lean. After an export timeout, editing only
+correspondence text cannot change the compilation. Repair the Lean input
+before requesting another check at the same limit.
 Complete endpoint correspondence and the standalone proof export for the frozen
 proof. Read the source inventory, contract/plan and initial mapping; consult
 original definitions and relevant proof bodies when needed. Preserve the
@@ -66,6 +74,21 @@ definitions determining their meaning, or replace a missing producer by a premis
 '''
 
 
+def native_feedback(directory, number):
+    """Identify the actual failing invocation. A failed export never ran Audit.lean."""
+    inspection=directory/'inspection.json'
+    inspected=inspection.is_file() and ir.load(inspection)['status']!='NOT_STARTED'
+    native=ir.load(directory/('compiler.json' if inspected else 'assembly-compiler.json'))
+    module=ir.load(directory/'compiled-module.json')
+    return {'candidate':number,'module':module['name'],
+            'input_kind':'audit_source' if inspected else 'assembly_inputs',
+            'source_sha256':ir.digest(directory/'Audit.lean') if inspected else module['source']['sha256'],
+            'diagnostic':ir.compiler_feedback(native,4000),
+            'timeout_seconds':native.get('timeout_seconds',native.get('native_limits',{}).get('timeout_seconds')),
+            **{key:native.get(key) for key in ('exit_code','wall_seconds','timed_out','error_kind',
+                                              'timeout_scope','cancelled','native_limits')}}
+
+
 def prepare(directory,out):
     directory,out=[Path(p).resolve() for p in (directory,out)]
     frozen=workflow.bound(directory)
@@ -75,6 +98,8 @@ def prepare(directory,out):
     out.mkdir(parents=True,exist_ok=False);inputs=out/'inputs';inputs.mkdir()
     for name in ['mapping.json','source-inventory.json']:
         shutil.copyfile(directory/'audit-b'/name,inputs/name)
+    if (directory/'audit-b/assembly-compiler.json').is_file():
+        write(inputs/'initial-feedback.json',native_feedback(directory/'audit-b',0))
     for name,path in [('contract.json',selected/'inputs/contract.json'),
                       ('plan.json',selected/'inputs/plan.json'),
                       ('proofs.json',selected/'proofs.json'),
@@ -89,7 +114,34 @@ def prepare(directory,out):
 class MappingContract:
     def __init__(self,out):
         self.out=Path(out).resolve();self.attempt=0;self.checked={}
+        self.timeouts={}
+        initial=self.out/'inputs/initial-feedback.json'
+        self.initial=None
+        if initial.is_file():
+            self.initial=Path(ir.load(self.out/'authority.json')['workflow'])/'audit-b'
+            self.remember_timeout(ir.load(initial))
         for name in ('drafts','feedback'):(self.out/name).mkdir(parents=True,exist_ok=True)
+
+    def remember_timeout(self,feedback):
+        if (feedback['input_kind']=='assembly_inputs' and feedback['timed_out'] and not feedback['cancelled']
+                and feedback['error_kind']=='LEAN_TIMEOUT' and feedback['timeout_scope']=='native_call'
+                and feedback['timeout_seconds'] is not None):
+            self.timeouts[feedback['module'],feedback['timeout_seconds']]=feedback
+
+    def before_export(self,out,source,checks):
+        """Suppress only a repeat of a native export timeout in this repair session."""
+        name=helper_modules.proof_module_spec(source,checks)[0]
+        recorder,_=current()
+        with lean_timeout_policy.whole_file_scope():
+            limit,_=lean_timeout_policy.allowance()
+        if recorder:limit=recorder.remaining(limit)
+        prior=self.timeouts.get((name,limit))
+        # A receipt still has to pass normal verification under the compiler lock.
+        if prior and not (helper_modules.proof_module_cache(out,name,recorder)/'module.json').is_file():
+            raise ValueError(f"Export not run. Candidate {prior['candidate']} timed out at the same "
+                f"{limit:g}s limit with identical Lean input. Revise the proof or library discharge. Read the original input with "
+                f"read_assembly_feedback(candidate={prior['candidate']}, kind='assembly_inputs', start=1, end=250).\n"
+                +prior['diagnostic'])
 
     @property
     def schema(self):
@@ -143,16 +195,22 @@ class MappingContract:
                 bpath=self.out/'proof-bundles'/f'{self.attempt:04d}.json';write(bpath,bundle)
                 audit_b.prepare(cpath,ppath,bpath,candidate,**{k:Path(v) if v else None for k,v in frozen['authority'].items()})
                 write(candidate/'mapping.json',value)
-                result=audit_b.build(candidate,frozen_contract=frozen['contract'])
+                result=audit_b.build(candidate,frozen_contract=frozen['contract'],
+                                     before_export=self.before_export if self.timeouts else None)
+                if result['assembly']=='ASSEMBLY-FAILED':
+                    self.remember_timeout(native_feedback(candidate,self.attempt))
             if result['status']!='AUDIT-B-MECHANICAL-PASSED':
                 from final_acceptance import proof_integrity
                 proof_integrity(candidate)
                 result.update(interface_deviation_requires_b_final=True)
         except (ValueError,KeyError,TypeError) as error:
-            report={'candidate':self.attempt,'error':str(error),'native_candidate':str(candidate) if candidate.exists() else None}
+            report={'candidate':self.attempt,'error':str(error),
+                    'native_candidate':str(candidate) if (candidate/'compiled-module.json').is_file() else None}
             write(self.out/'feedback'/f'{self.attempt:04d}.json',report)
-            raise ValueError(f'Candidate {self.attempt}: {error}\n'+diagnostics(candidate)+
-                f'\nRead complete own feedback with read_assembly_feedback(candidate={self.attempt}, kind=..., start=1, end=250).') from error
+            message=f'Candidate {self.attempt}: {error}'
+            if report['native_candidate']:
+                message+=f'\n{diagnostics(candidate)}\nRead complete own feedback with read_assembly_feedback(candidate={self.attempt}, kind=..., start=1, end=250).'
+            raise ValueError(message) from error
         self.checked[key]={'candidate':str(candidate),'result':result}
         write(self.out/'feedback'/f'{self.attempt:04d}.json',{'candidate':self.attempt,'native_candidate':str(candidate),'result':result})
         write(self.out/'accepted-mapping-path.json',{'candidate':str(candidate),'mapping':bind(candidate/'mapping.json'),
@@ -181,7 +239,7 @@ class AssemblyStage(ArtifactStage):
     def __init__(self,*args,**kwargs):
         super().__init__(*args,**kwargs)
         self.tools.append(pilot.carrier.tool('read_assembly_feedback',
-            'Read only this author stage\'s saved candidate, generated proof or full native diagnostics. Positive candidate ID; inclusive line bounds. No other case or arbitrary path is accessible.',
+            'Read own generated proof or native diagnostics by candidate ID and inclusive line bounds. Use 0 for the automatic build when initial-feedback.json is present.',
             {'candidate':{'type':'integer'},'kind':{'type':'string','enum':['mapping','feedback',*self.FILES]},
              'start':{'type':'integer'},'end':{'type':'integer'},'column':{'type':'integer'}},['candidate','kind','start','end']))
         self.tool_names={t['name'] for t in self.tools}
@@ -192,17 +250,26 @@ class AssemblyStage(ArtifactStage):
             return {'accepted':False,'error':'This assignment is connection diagnosis; read its declared inputs before reporting the repair route.'}
         try:
             number=args['candidate'];kind=args['kind']
-            if type(number) is not int or not 1<=number<=self.validator.attempt:
-                raise ValueError('Read an existing positive own candidate number')
+            initial=getattr(self.validator,'initial',None)
+            first=0 if initial is not None else 1
+            if type(number) is not int or not first<=number<=self.validator.attempt:
+                raise ValueError('Read an existing own candidate number')
             out=self.validator.out
             if kind in {'mapping','feedback'}:
-                path=out/('drafts' if kind=='mapping' else 'feedback')/f'{number:04d}.json'
+                if number==0:
+                    path=out/'inputs'/('mapping.json' if kind=='mapping' else 'initial-feedback.json')
+                else:
+                    path=out/('drafts' if kind=='mapping' else 'feedback')/f'{number:04d}.json'
                 text=path.read_text()
             else:
-                feedback=ir.load(out/'feedback'/f'{number:04d}.json')
-                native=Path(feedback.get('native_candidate') or out/'candidates'/f'{number:04d}')
-                if not native.resolve().is_relative_to((out/'candidates').resolve()):raise ValueError('Invalid own native candidate binding')
-                path=(__import__('helper_modules').compiled_input(native) if kind=='assembly_inputs'
+                if number==0:
+                    native=initial
+                    if native.is_symlink():raise ValueError('Invalid initial audit binding')
+                else:
+                    feedback=ir.load(out/'feedback'/f'{number:04d}.json')
+                    native=Path(feedback.get('native_candidate') or out/'candidates'/f'{number:04d}')
+                    if not native.resolve().is_relative_to((out/'candidates').resolve()):raise ValueError('Invalid own native candidate binding')
+                path=(helper_modules.compiled_input(native) if kind=='assembly_inputs'
                       else native/self.FILES[kind])
                 text=(ir.load(path)['stdout' if kind.endswith('stdout') else 'stderr']
                       if kind.endswith(('stdout','stderr')) else path.read_text())

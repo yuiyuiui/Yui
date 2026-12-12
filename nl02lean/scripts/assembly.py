@@ -65,11 +65,15 @@ def export_source(c, mapping):
     return source + LEVEL_PROBE.replace('__M_BINDERS__', omitted)
 
 
+def proof_source(c, mapping, formal):
+    return formal + export_source(c, mapping)
+
+
 def build(c, mapping, formal, out, work, *, checks=()):
     """Compile the stable source once, including actual universe/export checks."""
     start = time.monotonic()
     out, work = Path(out), Path(work)
-    source = formal + export_source(c, mapping)
+    source = proof_source(c, mapping, formal)
     (out/'Proof.lean').write_text(source)
     with lean_timeout_policy.whole_file_scope():
         native, module = helper_modules.compile_proof_module(source, checks, out, work)

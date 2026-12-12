@@ -66,7 +66,12 @@ class ProofRoundNative(unittest.TestCase):
             self.assertFalse(status['full_acceptance'])
             initial = out / 'audit-b'
             self.assertIn('SOURCE_FACING_ASSEMBLY_FAILED', ir.load(initial / 'mechanical.json')['errors'])
-            self.assertNotEqual(ir.load(initial / 'assembly-compiler.json')['exit_code'], 0)
+            failure = ir.load(initial / 'assembly-compiler.json')
+            self.assertNotEqual(failure['exit_code'], 0)
+            feedback = ir.load(directory / 'inputs/initial-feedback.json')
+            self.assertEqual(feedback['input_kind'], 'assembly_inputs')
+            self.assertEqual(feedback['diagnostic'], ir.compiler_feedback(failure, 4000))
+            self.assertFalse(feedback['timed_out'])
             with self.assertRaises(ValueError):
                 workflow.finish(out, machine=True)
             self.assertFalse((out / 'report.json').exists())
