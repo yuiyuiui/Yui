@@ -3,12 +3,14 @@
 import re
 
 import artifact_protocol as protocol
+import lean_timeout_policy
 
 
 POLICY = 'retained-proof-edit-1'
 LINE = re.compile(r'(?m)^(?:[^\n]*/)?Check\.lean:(\d+):(\d+): error(?:\([^\n)]*\))?:')
 SUBMISSION = protocol.obj({
     'proof': protocol.TEXT,
+    'timeout_seconds': lean_timeout_policy.TIMEOUT_OPTION,
     'edit': protocol.obj({
         'base': {'type': 'integer', 'minimum': 1},
         'old': protocol.TEXT,

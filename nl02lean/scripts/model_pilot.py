@@ -24,6 +24,7 @@ import strategy_bank
 import concurrency
 import execution_state as execution
 import proof_edits
+import lean_timeout_policy
 import proof_repair
 
 sys.path.insert(0, str(ir.ROOT/'nl0/scripts'))
@@ -151,6 +152,10 @@ class Stage(carrier.NativeCarrier):
             self.tools += [json_tool('check_transition','Compile a tactic body for the fixed target; no leading by, declarations, or placeholders.','proof'),
                            json_tool('submit_transition','Submit and check the final tactic body for the same target.','proof')]
             if self.draft_revisions:
+                self.system += (' For check_transition and submit_transition, normally omit timeout_seconds on the first try. '
+                    'After a wall timeout, use the diagnostic and measured work to repair bottlenecks or request '
+                    'a different positive timeout_seconds for this call within the authorized and remaining budgets. '
+                    'Keep the limit outside the proof or edit. Unchanged Lean input at the same effective limit is skipped.')
                 for spec in self.tools[-2:]:
                     spec['inputSchema'] = proof_edits.SUBMISSION
                     spec['description'] += (' Supply proof, or edit with a retained candidate number as base. '
@@ -252,7 +257,6 @@ class Stage(carrier.NativeCarrier):
         self.last_diagnostic = ''
 
     def dispatch(self, name, args):
-        import lean_timeout_policy
         key = {'submit_transition':'transition', 'check_transition':'transition',
                'submit_plan':'plan', 'check_plan':'plan',
                'submit_interface':'interface', 'check_interface':'interface'}.get(name, name)
@@ -261,9 +265,11 @@ class Stage(carrier.NativeCarrier):
         with lean_timeout_policy.stage_scope(self):
             return self.dispatch_tool(name, args)
 
-    def _check_transition(self, packaged, revisions):
+    def _check_transition(self, packaged, revisions, requested):
         """Compare only the rendered input that would require a new native check."""
         timeout = self.lean_timeout()
+        if requested is not None:
+            timeout = min(timeout, requested) if timeout is not None else requested
         options = {'locate_body': True} if revisions else {}
         identity = None
 
@@ -272,7 +278,6 @@ class Stage(carrier.NativeCarrier):
             identity = rendered_identity
             if not self.transition_timeouts:
                 return
-            import lean_timeout_policy
             limit, _ = lean_timeout_policy.allowance(timeout)
             recorder, task = execution.current()
             if recorder:
@@ -356,11 +361,13 @@ class Stage(carrier.NativeCarrier):
                     self.accepted = value
             elif name in ('check_transition','submit_transition'):
                 revisions = getattr(self, 'draft_revisions', False)
+                ir.need(revisions or 'timeout_seconds' not in args,'Timeout selection requires the local proof author')
+                requested = lean_timeout_policy.author_timeout('native',args) if revisions else None
                 value = proof_edits.expand(args, self.own_lean_drafts['proof']) if revisions else args['proof']
                 observed_args = {'proof': value}
                 import local_helpers
                 packaged=local_helpers.package(self.cpath,self.plan,self.step,value,self.local_helpers)
-                result, identity = self._check_transition(packaged, revisions)
+                result, identity = self._check_transition(packaged, revisions, requested)
                 number=len(self.own_lean_drafts['proof'])+1
                 record={'proof':value,'statement':self.plan['steps'][next(i for i,s in enumerate(self.plan['steps']) if s['id']==self.step)]['statement'],
                         'proof_package':packaged}
@@ -371,6 +378,7 @@ class Stage(carrier.NativeCarrier):
                         and strategy_bank.native_timeout_kind(result) == 'NATIVE_WALL_TIMEOUT'):
                     beats = result.get('native_limits', {}).get('max_heartbeats') or runtime_config.native_heartbeats()
                     self.transition_timeouts[identity, beats, result['timeout_seconds']] = number
+                    result['authorized_timeout_seconds'] = runtime_config.configured_timeout('native')
                 if ir.native_succeeded(result) and name.startswith('submit'):
                     self.accepted = {'proof':packaged}
             elif name in {'dispatch_helpers','helper_status','collect_helper','wait_for_helpers'} and name in self.tool_names:
@@ -415,7 +423,7 @@ class Stage(carrier.NativeCarrier):
             result = {'accepted':False,'error':str(e),'feedback_kind':'candidate_rejected'}
             if isinstance(e, _RepeatedTransitionTimeout):
                 result.update(stage_complete=False, prior_candidate=e.candidate,
-                    next_action='Use read_lean_draft to review the prior check. Revise the proof or its checked helpers before retrying.')
+                    next_action='Use read_lean_draft to review the prior check. Repair the proof or helpers, or select a different effective timeout_seconds if measurements justify it.')
             self.last_diagnostic=str(e)[:14000]
         self.observe_proof_progress(name,observed_args,result)
         if record is not None:
@@ -550,7 +558,6 @@ class Stage(carrier.NativeCarrier):
                            'packet':self.proof_packet()},ensure_ascii=False)
 
     def execute(self):
-        import lean_timeout_policy
         from role_sessions import current
         session=current()
         if session and not getattr(self,'_role_dispatching',False):

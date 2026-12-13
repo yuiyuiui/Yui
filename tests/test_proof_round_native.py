@@ -36,6 +36,60 @@ class ProofRoundNative(unittest.TestCase):
         ir.write(prior / 'report.json', report)
         return out, prior
 
+    def test_automatic_export_retries_only_yuiproof_at_the_author_requested_limit(self):
+        import json
+        import pilot_common,project_config,lean_timeout_policy
+        from test_postprocessing import export_timeout
+        seed,prior=self.seed()
+        source=seed.parent/'source'
+        out=self.root/'nl0-to-lean/0001/workflow'
+        reviewed=ir.load(seed.parent/'interface-review/stage/accepted.json')
+        config=ir.load(project_config.template())
+        config['timeouts'].update(initial_native_seconds=180,initial_export_seconds=1800,whole_file_seconds=5400)
+        path=self.root/'limits.json';ir.write(path,config)
+        actual=pilot_common._run_lean
+        exports=[];checks=[];inspections=[]
+        def trace(file,work,**options):
+            if file.name.startswith('YuiProof'):
+                exports.append((file.name,options['timeout']))
+                if len(exports)==1:return export_timeout(options['timeout'])
+            elif file.name=='Check.lean':checks.append(options['timeout'])
+            elif file.name=='Audit.lean':inspections.append(options['timeout'])
+            return actual(file,work,**options)
+        def repair(directory,*args,**kwargs):
+            feedback=ir.load(directory/'inputs/initial-feedback.json')
+            self.assertEqual(feedback['timeout_seconds'],1800)
+            self.assertEqual(feedback['authorized_timeout_seconds'],5400)
+            stage=audit_b_mapping.AssemblyStage(directory/'stage',audit_b_mapping.PROMPT,phase='audit-b-assembly',
+                library=False,validator=audit_b_mapping.MappingContract(directory))
+            self.addCleanup(stage.release_resources,'USER_CANCELLED')
+            value=ir.load(directory/'inputs/mapping.json')
+            repeated=stage.dispatch('submit_draft',{'artifact':value})
+            self.assertIn('Candidate 0 timed out',repeated['error'])
+            checked=stage.dispatch('check_draft',{'artifact':value,'timeout_seconds':4200})
+            self.assertTrue(checked['accepted'],checked)
+            self.assertFalse(checked['stage_complete'])
+            submitted=stage.dispatch('submit_artifact',{'artifact_json':json.dumps(value),'timeout_seconds':2700})
+            self.assertTrue(submitted['stage_complete'],submitted)
+            self.assertTrue(submitted['validation']['reused_exact_native_check'])
+            self.assertEqual(stage.accepted,value)
+            self.assertEqual(ir.load(directory/'drafts/0002.json'),value)
+            qualified_artifact(directory/'stage',stage.accepted)
+        def review(directory,*args,**kwargs):qualified_artifact(directory/'stage',reviewed)
+        with project_config.use(path),patch.object(full_workflow.interface_review,'run',side_effect=review), \
+                patch.object(run_graph.pilot,'Stage',side_effect=AssertionError('Unexpected proof author')), \
+                patch.object(pilot_common,'_run_lean',side_effect=trace), \
+                patch.object(audit_b_mapping,'run',side_effect=repair):
+            result=full_workflow.from_interface('closed-addition',source,seed.parent/'author',out,
+                concurrency.serial_budget(),lambda *args,**kwargs:None,prior_run=prior)
+            self.assertIsNone(lean_timeout_policy.export_request.get())
+        self.assertEqual(result['status'],'WORKFLOW-PASSED')
+        self.assertEqual([s for _,s in exports],[1800,4200])
+        self.assertEqual(exports[0][0],exports[1][0])
+        self.assertTrue(checks)
+        self.assertEqual(set(checks),{1200})
+        self.assertEqual(inspections,[5400])
+
     def test_pending_export_failure_routes_to_repair_without_a_fragment_retry(self):
         seed, prior = self.seed()
         source = seed.parent / 'source'

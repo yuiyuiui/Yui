@@ -256,10 +256,12 @@ def from_interface(case,source,interface,destination,budget,progress,*,proof_bud
         prior_run=prior_run,reviewed_interface=review_directory/'review.json',sessions=sessions)
     if not workflow.proof_rounds.locally_complete(proof.get('status')):
         raise StageFailure('PROOF_UNFINISHED','Actual Lean proof queue unfinished; preserve each node outcome',phase='proof',evidence=proof_directory/'report.json')
-    import audit_b,final_acceptance
+    import audit_b,final_acceptance,lean_timeout_policy
     workflow.prepare_audit(destination)
     try:
-        built=audit_b.build(destination/'audit-b',frozen_contract=frozen['contract'])
+        initial=lean_timeout_policy.author_timeout('export',{})
+        with lean_timeout_policy.stage_scope(),lean_timeout_policy.export_scope(initial):
+            built=audit_b.build(destination/'audit-b',frozen_contract=frozen['contract'])
         ready=built['status']=='AUDIT-B-MECHANICAL-PASSED'
         if not ready:
             final_acceptance.proof_integrity(destination/'audit-b');ready=True

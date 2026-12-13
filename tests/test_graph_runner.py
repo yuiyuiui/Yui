@@ -50,13 +50,13 @@ class PackagingTests(unittest.TestCase):
         recorder = self.owned_recorder()
         with execution_state.activate(recorder, 'T001'):
             with patch.object(pilot_common, '_run_lean', side_effect=native_timeout):
-                first = stage.dispatch('check_transition', {'proof': LIFT})
-                blocked = stage.dispatch('submit_transition', {'edit': {'base': 1}})
+                first = stage.dispatch('check_transition', {'proof': LIFT, 'timeout_seconds': 180})
+                blocked = stage.dispatch('submit_transition', {'edit': {'base': 1}, 'timeout_seconds': 180})
                 self.assertEqual(blocked['prior_candidate'], first['candidate'])
             with patch.object(ir, 'run_lean', wraps=ir.run_lean) as native:
                 independent = ir.check(self.cpath, self.plan, {'T001': LIFT}, only='T001')
                 self.assertTrue(ir.native_succeeded(independent), independent)
-                submitted = stage.dispatch('submit_transition', {'edit': {'base': 1}})
+                submitted = stage.dispatch('submit_transition', {'edit': {'base': 1}, 'timeout_seconds': 180})
                 self.assertTrue(submitted['stage_complete'], submitted)
                 self.assertTrue(submitted['native_reused'])
                 self.assertEqual(submitted['candidate'], 2)

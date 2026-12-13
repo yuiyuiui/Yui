@@ -54,6 +54,12 @@ short limit. An optional trial_body applies only to this probe. A probe
 cannot update a helper or accept a proof. A short timeout alone does not
 identify the cause.
 Address the bottlenecks you can locate before the next complete check.
+Normally omit timeout_seconds on the first attempt. If measured work justifies
+a different limit, pass positive timeout_seconds alongside artifact or
+artifact_json on a check or submission. It applies only to this YuiProof
+export, capped by its authorization and remaining stage and case budgets.
+Changing a request without changing the effective limit cannot retry the
+same timed-out input. Audit.lean inspection uses its own allowance.
 Complete endpoint correspondence and the standalone proof export for the frozen
 proof. Read the source inventory, contract/plan and initial mapping; consult
 original definitions and relevant proof bodies when needed. Preserve the
@@ -94,6 +100,7 @@ def native_feedback(directory, number):
             'input_kind':'audit_source' if inspected else 'assembly_inputs',
             'source_sha256':ir.digest(directory/'Audit.lean') if inspected else module['source']['sha256'],
             'diagnostic':ir.compiler_feedback(native,4000),
+            'authorized_timeout_seconds':lean_timeout_policy.authorized('whole_file'),
             'timeout_seconds':native.get('timeout_seconds',native.get('native_limits',{}).get('timeout_seconds')),
             **{key:native.get(key) for key in ('exit_code','wall_seconds','timed_out','error_kind',
                                               'timeout_scope','cancelled','native_limits')}}
@@ -143,13 +150,14 @@ class MappingContract:
         name=helper_modules.proof_module_spec(source,checks)[0]
         recorder,_=current()
         with lean_timeout_policy.whole_file_scope():
-            limit,_=lean_timeout_policy.allowance()
+            limit,_=lean_timeout_policy.allowance(lean_timeout_policy.export_request.get())
         if recorder:limit=recorder.remaining(limit)
         prior=self.timeouts.get((name,limit))
         # A receipt still has to pass normal verification under the compiler lock.
         if prior and not (helper_modules.proof_module_cache(out,name,recorder)/'module.json').is_file():
             raise ValueError(f"Export not run. Candidate {prior['candidate']} timed out at the same "
-                f"{limit:g}s limit with identical Lean input. Revise the proof or library discharge. Read the original input with "
+                f"{limit:g}s limit with identical Lean input. Revise the proof or library discharge, or request a "
+                f"different effective timeout_seconds if justified. Authorized seconds: {lean_timeout_policy.authorized('whole_file')}. Read the original input with "
                 f"read_assembly_feedback(candidate={prior['candidate']}, kind='assembly_inputs', start=1, end=250).\n"
                 +prior['diagnostic'])
 
@@ -233,7 +241,10 @@ def diagnostics(candidate):
     for name in ('assembly-compiler.json','compiler.json'):
         path=Path(candidate)/name
         if not path.exists():continue
-        excerpts.append(name+':\n'+ir.compiler_feedback(ir.load(path),12000))
+        native=ir.load(path)
+        if name=='assembly-compiler.json' and native.get('timed_out'):
+            excerpts.append(f"Authorized YuiProof seconds: {lean_timeout_policy.authorized('whole_file')}")
+        excerpts.append(name+':\n'+ir.compiler_feedback(native,12000))
     return '\n'.join(excerpts)[:24000]
 
 
@@ -277,6 +288,7 @@ def probe_source(manifest, proofs, step, helper=None, trial_body=None):
 
 class AssemblyStage(ArtifactStage):
     """One connection author with read-only diagnostics for its own candidates."""
+    EXPORT_TOOLS={'check_draft','submit_draft','check_artifact','submit_artifact'}
     FILES={'proof_source':'Proof.lean','audit_source':'Audit.lean','assembly_inputs':None,
            'mechanical':'mechanical.json','assembly':'assembly.json','inspection':'inspection.json',
            'compiler_stdout':'compiler.json','compiler_stderr':'compiler.json',
@@ -285,7 +297,11 @@ class AssemblyStage(ArtifactStage):
     def __init__(self,*args,**kwargs):
         super().__init__(*args,**kwargs)
         kinds=['mapping','feedback',*self.FILES]
-        if self.artifact_phase=='audit-b-assembly' and isinstance(self.validator,MappingContract):
+        self.connection_author=self.artifact_phase=='audit-b-assembly' and isinstance(self.validator,MappingContract)
+        if self.connection_author:
+            for tool in self.tools:
+                if tool['name'] in self.EXPORT_TOOLS:
+                    tool['inputSchema']['properties']['timeout_seconds']=lean_timeout_policy.TIMEOUT_OPTION
             kinds.append('local_timings')
             self.tools.append(pilot.carrier.tool('probe_assembly',
                 'Diagnose one candidate step or named helper. Optional temporary tactic body. No acceptance or edits.',
@@ -329,6 +345,15 @@ class AssemblyStage(ArtifactStage):
                 **{key:native.get(key) for key in ('exit_code','timed_out','timeout_scope','error_kind','cancelled','wall_seconds')}}
 
     def dispatch(self,name,args):
+        if self.connection_author and name in self.EXPORT_TOOLS:
+            try:
+                seconds=lean_timeout_policy.author_timeout('export',args)
+            except ValueError as error:
+                result={'accepted':False,'stage_complete':False,'feedback_kind':'candidate_rejected','error':str(error)}
+                pilot.carrier.append(self.logs/'tools.jsonl',{'tool':name,'arguments':args,'result':result,'wall_seconds':0})
+                return result
+            with lean_timeout_policy.stage_scope(self),lean_timeout_policy.export_scope(seconds):
+                return super().dispatch(name,args)
         if name not in ('read_assembly_feedback','probe_assembly'):return super().dispatch(name,args)
         start=time.monotonic()
         try:

@@ -72,6 +72,7 @@ def proof_module_cache(out, name, recorder):
 
 def compile_proof_module(source, checks, out, work):
     """Case-owned reuse only. Compilation alone never grants Audit B acceptance."""
+    import lean_timeout_policy
     import shutil
     from execution_state import current
     from controller_common import bind, write
@@ -102,7 +103,7 @@ def compile_proof_module(source, checks, out, work):
         else:
             file = target/(name+'.lean');file.write_text(body)
             native = ir.run_lean(file, Path(work), output=file.with_suffix('.olean'),
-                                 jobs=identity['options']['jobs'])
+                                 jobs=identity['options']['jobs'], timeout=lean_timeout_policy.export_request.get())
             if ir.native_succeeded(native):
                 artifacts = {}
                 for suffix in ('.lean', '.olean', '.olean.private', '.olean.server', '.ilean'):

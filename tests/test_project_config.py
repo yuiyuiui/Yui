@@ -36,6 +36,43 @@ class ProjectConfigTests(unittest.TestCase):
         self.assertEqual(Path(receipt['path']),path/project_config.NAME)
         return path,receipt['configuration']
 
+    def test_optional_first_limits_keep_old_project_and_frozen_settings(self):
+        path,config=self.project('limits')
+        limits=config['timeouts']
+        self.assertIsNone(limits.pop('initial_native_seconds'))
+        self.assertIsNone(limits.pop('initial_export_seconds'))
+        original=json.dumps(config,indent=4)
+        (path/project_config.NAME).write_text(original)
+        self.assertEqual(project_config.open_project(path),config)
+        self.assertEqual((path/project_config.NAME).read_text(),original)
+        import lean_timeout_policy as policy
+        with project_config.use(path/project_config.NAME):
+            self.assertIsNone(policy.author_timeout('native',{}))
+            self.assertIsNone(policy.author_timeout('export',{}))
+            self.assertEqual(policy.allowance(),(1200,False))
+            with policy.whole_file_scope():
+                self.assertEqual(policy.allowance(),(1800,False))
+        limits.update(initial_native_seconds=45,whole_file_seconds=5400,initial_export_seconds=1800)
+        (path/project_config.NAME).write_text(json.dumps(config))
+        result=self.invoke('prepare',path/'proof.md','--track','nl0','--target','Every n equals itself.')
+        job=json.loads((Path(result['runs'][0])/'job.json').read_bytes())
+        with project_config.use(project_config.for_run(job)):
+            self.assertEqual(policy.author_timeout('native',{}),45)
+            self.assertEqual(policy.author_timeout('export',{}),1800)
+
+    def test_first_limits_must_be_positive_and_within_authorization(self):
+        _,config=self.project('invalid-limits')
+        limits=config['timeouts']
+        for key,upper in [('initial_native_seconds','native_seconds'),('initial_export_seconds','whole_file_seconds')]:
+            for invalid in (0,-1,True,False,'5',float('inf'),float('nan'),limits[upper]+1):
+                with self.subTest(key=key,invalid=invalid),self.assertRaises(ValueError):
+                    project_config.validate({**config,'timeouts':{**limits,key:invalid}})
+            project_config.validate({**config,'timeouts':{**limits,key:limits[upper]}})
+            legacy={k:v for k,v in limits.items() if k!=key}
+            project_config.validate({**config,'timeouts':legacy})
+        for bad in ({**limits,'extra':10},{k:v for k,v in limits.items() if k!='native_seconds'}):
+            with self.assertRaises(ValueError):project_config.validate({**config,'timeouts':bad})
+
     def test_edit_before_first_run_and_independent_batch_settings(self):
         left,config = self.project('left')
         right,other = self.project('right')

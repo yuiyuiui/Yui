@@ -105,11 +105,12 @@ class BasisDischargeTests(unittest.TestCase):
             self.assertIsNone(b2lean.compiled_prefix({'contract':str(file)},self.workflow/'audit-b/Proof.lean'))
 
     def test_real_final_closure_uses_thirty_minutes_on_its_first_native_check(self):
+        import lean_timeout_policy
         actual=pilot_common._run_lean;limits=[]
         def controlled(file,work,**kwargs):
             limits.append(kwargs['timeout'])
             return actual(file,work,**kwargs)
-        with patch.object(pilot_common,'_run_lean',side_effect=controlled):
+        with lean_timeout_policy.export_scope(30),patch.object(pilot_common,'_run_lean',side_effect=controlled):
             result=b2lean.finish(self.workflow,self.root/'whole-limit',context=self.context,intermediate=self.intermediate)
         self.assertEqual(limits,[1800])
         self.assertEqual(result['status'],'WORKFLOW-PASSED')

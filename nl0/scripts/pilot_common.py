@@ -106,6 +106,7 @@ def run_lean(file: Path, work: Path, *, extra: list[Path] = (), sandbox: bool = 
 
 def _run_lean(file, work, *, extra, sandbox, output, timeout, stage_limited, module_root=None, jobs=1):
     import lean_libraries
+    import lean_timeout_policy
     import native_workspace
     native_workspace.record(work, confirmed=True, phase='not-started')
     config = __import__('runtime_config')
@@ -125,18 +126,15 @@ def _run_lean(file, work, *, extra, sandbox, output, timeout, stage_limited, mod
         profile = work / 'sandbox.sb'
         profile.write_text(sandbox_profile(work,library_paths=library_paths))
         cmd = ['/usr/bin/sandbox-exec', '-f', str(profile)] + cmd
-    started = time.monotonic()
+    env = lean_env(work,extra,library_paths=library_paths)
     recorder, task = current()
-    case_limited = False
-    if recorder:
-        recorder.check(task)
-        remaining = recorder.remaining(timeout)
-        case_limited = recorder.deadline is not None and (timeout is None or remaining < timeout)
-        timeout = remaining
     from run_resources import MARKER, register_workspace, register_child
     if (recorder and not (work/MARKER).exists() and
         work.resolve().parent == Path(__import__('tempfile').gettempdir()).resolve()):
         register_workspace(work, recorder.root)
+    if recorder:
+        recorder.check(task)
+        lean_timeout_policy.stage_remaining()
     check = recorder.lean_started(task,file) if recorder else None
     process = None; owner = None; launched = None
     observed_stdout = observed_stderr = ''
@@ -156,7 +154,21 @@ def _run_lean(file, work, *, extra, sandbox, output, timeout, stage_limited, mod
         return stopped
     try:
         native_workspace.record(work, confirmed=False, phase='launching')
-        process = subprocess.Popen(cmd, cwd=work/'output', env=lean_env(work,extra,library_paths=library_paths),
+        # Saving the source snapshot can consume the rest of either budget.
+        try:
+            if recorder:recorder.check(task)
+            started = time.monotonic()
+            left = lean_timeout_policy.stage_remaining()
+            if left is not None and (timeout is None or left <= timeout):
+                timeout,stage_limited = left,True
+            remaining = recorder.remaining(timeout) if recorder else timeout
+            case_limited = remaining != timeout
+            timeout = remaining
+        except (TimeoutError,Cancelled) as error:
+            if check:
+                recorder.lean_finished(task,check,{'status':'NOT_STARTED','reason':str(error)})
+            raise
+        process = subprocess.Popen(cmd, cwd=work/'output', env=env,
             stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,start_new_session=True)
         launched={'pid':process.pid,'pgid':process.pid,'started':None,
                   'cleanup_uncertainty':'Native child launched; OS start identity not yet confirmed'}

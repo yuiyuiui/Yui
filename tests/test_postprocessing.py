@@ -121,6 +121,53 @@ class PostprocessingTests(unittest.TestCase):
             self.assertNotEqual(attempts[-1][0],attempts[-2][0])
             self.assertEqual(len(attempts),4)
 
+    def test_author_timeout_wrappers_reject_invalid_and_block_same_effective_limit(self):
+        stage,value,frozen=self.failed_connection()
+        requests={'check_draft':{'artifact':value},'submit_draft':{'artifact':value},
+                  'check_artifact':{'artifact_json':json.dumps(value)},
+                  'submit_artifact':{'artifact_json':json.dumps(value)}}
+        with patch.object(mapping.workflow,'bound',return_value=frozen), \
+                patch.object(mapping.ir,'check',return_value={'exit_code':0}), \
+                patch.object(pilot_common,'_run_lean',side_effect=AssertionError('Unexpected repeat export')):
+            for name,args in requests.items():
+                tool=next(t for t in stage.tools if t['name']==name)
+                self.assertIn('timeout_seconds',tool['inputSchema']['properties'])
+                for invalid in (None,0,-1,False,True,'120',float('inf'),float('nan')):
+                    with self.subTest(name=name,invalid=invalid):
+                        reply=stage.dispatch(name,dict(args,timeout_seconds=invalid))
+                        self.assertFalse(reply['accepted'])
+                        self.assertIn('error',reply)
+            self.assertEqual(stage.validator.attempt,1)
+            for name,args in requests.items():
+                blocked=stage.dispatch(name,dict(args,timeout_seconds=5400))
+                self.assertIn('Candidate 1 timed out',blocked['error'])
+                self.assertIn('1800',blocked['error'])
+                self.assertFalse(blocked['accepted'])
+        self.assertIsNone(stage.accepted)
+        self.assertEqual(len(stage.validator.timeouts),1)
+        self.assertIsNone(mapping.lean_timeout_policy.export_request.get())
+
+    def test_export_limit_is_per_call_and_uses_the_remaining_stage_budget(self):
+        validator,value,frozen=self.prepared()
+        stage=mapping.AssemblyStage(validator.out/'stage',mapping.PROMPT,phase='audit-b-assembly',
+                                    library=False,validator=validator)
+        self.addCleanup(stage.release_resources,'USER_CANCELLED')
+        def timeout(file,work,**options):return export_timeout(options['timeout'])
+        with patch.object(mapping.workflow,'bound',return_value=frozen), \
+                patch.object(mapping.ir,'check',return_value={'exit_code':0}), \
+                patch.object(pilot_common,'_run_lean',side_effect=timeout) as native:
+            first=stage.dispatch('check_artifact',dict(artifact_json=json.dumps(value),timeout_seconds=300))
+            self.assertIn('300',first['error'])
+            second=stage.dispatch('submit_draft',dict(artifact=value))
+            self.assertIn('1800',second['error'])
+            stage.timeout=130
+            stage.dispatch('check_draft',dict(artifact=value,timeout_seconds=4200))
+            self.assertEqual([c.kwargs['timeout'] for c in native.call_args_list[:2]],[300,1800])
+            self.assertEqual(native.call_count,3)
+            self.assertTrue(native.call_args.kwargs['stage_limited'])
+            self.assertLessEqual(native.call_args.kwargs['timeout'],130)
+        self.assertIsNone(mapping.lean_timeout_policy.export_request.get())
+
     def test_other_failures_do_not_suppress_the_next_export(self):
         validator,value,frozen=self.prepared()
         failures=[dict(exit_code=1,stdout='error: unknown identifier',stderr='',wall_seconds=1),

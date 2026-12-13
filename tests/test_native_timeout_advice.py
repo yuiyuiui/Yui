@@ -57,6 +57,48 @@ class NativeTimeoutAdviceTests(unittest.TestCase):
                                self.plan,'T001',instruction_arm=arm,**kwargs)
         self.stages.append(stage);return stage
 
+    def test_author_can_raise_a_short_local_limit_but_cannot_bypass_the_cap(self):
+        import project_config
+        config=ir.load(project_config.template())
+        config['timeouts']['initial_native_seconds']=180
+        path=self.root/'limits.json';ir.write(path,config)
+        with project_config.use(path),patch.object(pilot_common,'_run_lean',side_effect=native_timeout) as native:
+            stage=self.stage()
+            first=stage.dispatch('check_transition',{'proof':LIFT})
+            self.assertEqual(first['timeout_seconds'],180)
+            self.assertEqual(first['authorized_timeout_seconds'],1200)
+            self.assertIn('Retained native timeout diagnostic.',first['stderr'])
+            second=stage.dispatch('submit_transition',{'edit':{'base':1},'timeout_seconds':780})
+            self.assertEqual(second['timeout_seconds'],780)
+            self.assertEqual(first['lean_sha256'],second['lean_sha256'])
+            self.assertEqual(stage.dispatch('check_transition',{'proof':LIFT})['prior_candidate'],1)
+            third=stage.dispatch('check_transition',{'proof':LIFT,'timeout_seconds':5400})
+            self.assertEqual(third['timeout_seconds'],1200)
+            blocked=stage.dispatch('submit_transition',{'proof':LIFT,'timeout_seconds':2400})
+            self.assertEqual(blocked['prior_candidate'],3)
+            self.assertEqual([call.kwargs['timeout'] for call in native.call_args_list],[180,780,1200])
+            self.assertEqual(stage.own_lean_drafts['proof'][2]['proof_package'],LIFT)
+            self.assertEqual((stage.api_calls,stage.lean_calls),(0,3))
+            fresh=self.stage()
+            self.assertEqual(fresh.dispatch('check_transition',{'proof':LIFT,'timeout_seconds':780})['timeout_seconds'],780)
+            for other in (self.stage(arm='direct'),self.stage(private_worker=True)):
+                self.assertEqual(other.dispatch('check_transition',{'proof':LIFT})['timeout_seconds'],1200)
+                for tool in other.tools:
+                    if tool['name'] in ('check_transition','submit_transition'):
+                        self.assertNotIn('timeout_seconds',tool['inputSchema']['properties'])
+
+    def test_invalid_local_timeout_never_creates_a_draft_or_native_call(self):
+        stage=self.stage()
+        with patch.object(pilot_common,'_run_lean',side_effect=AssertionError('Invalid timeout reached Lean')):
+            for name in ('check_transition','submit_transition'):
+                for value in (None,0,-1,True,False,'60',float('inf'),float('nan')):
+                    with self.subTest(name=name,value=value):
+                        reply=stage.dispatch(name,{'proof':LIFT,'timeout_seconds':value})
+                        self.assertFalse(reply['accepted'])
+                        self.assertIn('error',reply)
+        self.assertEqual(stage.own_lean_drafts['proof'],{})
+        self.assertEqual(stage.lean_calls,0)
+
     def test_timeout_then_unchanged_submit_keeps_the_original_check(self):
         import execution_state
         import native_workspace

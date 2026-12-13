@@ -104,10 +104,15 @@ def validate(config):
             raise ValueError('Expected model settings for '+name)
         validate_profile({**bases['nl0'], **fields})
     concurrency.resolve(config['max_concurrency'])
-    if set(config['timeouts']) != set(factory['timeouts']):
+    limits = config['timeouts']
+    optional = {'initial_native_seconds':'native_seconds', 'initial_export_seconds':'whole_file_seconds'}
+    if set(limits) | optional.keys() != set(factory['timeouts']):
         raise ValueError('Invalid project timeout settings')
-    for value in config['timeouts'].values():
+    for value in limits.values():
         time_limit(value)
+    for initial, cap in optional.items():
+        if limits.get(initial) is not None and limits[cap] is not None and limits[initial] > limits[cap]:
+            raise ValueError(f'{initial} cannot exceed {cap}')
     beats = config['lean'].get('max_heartbeats')
     if set(config['lean']) != {'max_heartbeats'} or type(beats) is not int or beats <= 0:
         raise ValueError('lean.max_heartbeats must be a positive integer')

@@ -1,7 +1,9 @@
 """Real retry/native limits and evidence-integrity edges for shared case budgets."""
 import harness_support
+from contextlib import ExitStack
 import json
 from pathlib import Path
+from types import SimpleNamespace
 import tempfile
 import threading
 import time
@@ -12,6 +14,7 @@ from controller_common import write
 import execution_state as execution
 import fault_control
 import ir
+import lean_timeout_policy as policy
 from native_fault_fixtures import NativeFaultFixture
 from native_fixture import NativeFixture
 from clean_stage import ArtifactStage
@@ -21,6 +24,66 @@ from unittest.mock import patch
 
 
 class DeadlineEdgeTests(unittest.TestCase):
+    def test_deadlines_before_or_during_lean_preparation_prevent_launch(self):
+        with tempfile.TemporaryDirectory() as raw, ExitStack() as cleanup:
+            root=Path(raw);work=root/'work';(work/'input').mkdir(parents=True)
+            source=work/'input/Check.lean';source.write_text('example : True := trivial\n')
+            for scope in ('stage','case'):
+                for when in ('entry','environment','snapshot'):
+                    with self.subTest(scope=scope,when=when):
+                        recorder=execution.Recorder(root/f'{scope}-{when}','deadline',concurrency.resolve(1))
+                        cleanup.callback(recorder.close,'CONTROL_FINISHED')
+                        stage=SimpleNamespace(started=time.monotonic(),timeout=130)
+                        def expire():
+                            if scope=='stage':policy.stage_deadline.set(time.monotonic()-1)
+                            else:recorder.deadline=time.monotonic()-1
+                        target,method=(recorder,'lean_started') if when=='snapshot' else (pilot_common,'lean_env')
+                        original=getattr(target,method)
+                        def delayed(*args,**kwargs):
+                            result=original(*args,**kwargs)
+                            if when!='entry':expire()
+                            return result
+                        error=TimeoutError if scope=='stage' else execution.CaseDeadlineExceeded
+                        with execution.activate(recorder,'T001'),policy.stage_scope(stage), \
+                                patch.object(target,method,side_effect=delayed) as preparation, \
+                                patch.object(pilot_common,'subprocess') as process:
+                            process.Popen.side_effect=AssertionError('Lean launched after deadline')
+                            if when=='entry':expire()
+                            with self.assertRaises(error):
+                                pilot_common.run_lean(source,work,timeout=4200)
+                            if when!='entry':preparation.assert_called_once()
+                            process.Popen.assert_not_called()
+                        state=recorder.state['tasks'].get('T001',{})
+                        self.assertFalse(state.get('current_lean_check'))
+                        if when=='snapshot':
+                            record=ir.load(state['latest_lean_check']['log_path'])
+                            self.assertEqual(record['status'],'NOT_STARTED')
+                            self.assertNotIn('exit_code',record)
+                        else:
+                            self.assertFalse(list((recorder.root/'native-checks').glob('*')))
+
+    def test_real_lean_clamps_to_remaining_case_and_stage_at_launch(self):
+        with tempfile.TemporaryDirectory() as raw, ExitStack() as cleanup:
+            root=Path(raw);work=root/'work';(work/'input').mkdir(parents=True)
+            source=work/'input/Check.lean';source.write_text('example : True := trivial\n')
+            recorder=execution.Recorder(root/'case','limits',concurrency.resolve(1),time_budget_seconds=90)
+            cleanup.callback(recorder.close,'CONTROL_FINISHED')
+            stage=SimpleNamespace(started=time.monotonic(),timeout=130)
+            prepare=pilot_common.lean_env
+            def delayed(*args,**kwargs):
+                env=prepare(*args,**kwargs)
+                policy.stage_deadline.set(time.monotonic()+25)
+                return env
+            with execution.activate(recorder,'T001'),policy.stage_scope(stage),policy.whole_file_scope():
+                first=pilot_common.run_lean(source,work,timeout=4200)
+                self.assertGreaterEqual(first['native_limits']['timeout_seconds'],recorder.remaining())
+                with patch.object(pilot_common,'lean_env',side_effect=delayed):
+                    second=pilot_common.run_lean(source,work,timeout=4200)
+                self.assertGreaterEqual(second['native_limits']['timeout_seconds'],policy.stage_remaining())
+            for result,limit in [(first,90),(second,25)]:
+                self.assertTrue(pilot_common.native_succeeded(result),result)
+                self.assertLessEqual(result['native_limits']['timeout_seconds'],limit)
+
     def test_initialization_deadline_is_unverified_but_preserves_recorded_faults(self):
         for fault in ('none','context','transport','isolation'):
             with self.subTest(fault=fault),tempfile.TemporaryDirectory(prefix='yui-startup-budget-') as raw:
