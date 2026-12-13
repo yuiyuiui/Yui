@@ -151,20 +151,24 @@ def reference_bindings(names, destination):
     return bindings
 
 
+def _allowed_banks(stage):
+    return reference_policy().banks_for(stage.mode, stage.instruction_arm,
+        connection_author=getattr(stage, 'connection_author', False))
+
+
 def install_reference(stage, bindings=None):
-    policy = reference_policy()
-    names = policy.banks_for(stage.mode, stage.instruction_arm)
+    names = _allowed_banks(stage)
     if names:
         stage.strategy_banks = bindings if bindings is not None else reference_bindings(
             names, stage.logs/'strategy-reference')
-        stage.tools.append(policy.tool(names))
+        stage.tools.append(reference_policy().tool(names))
 
 
 def consult(stage, query):
     """Permissions and immutable source data govern references, independently of Lean."""
     import artifact_protocol as protocol
     policy = reference_policy()
-    names = policy.banks_for(stage.mode, stage.instruction_arm)
+    names = _allowed_banks(stage)
     try:
         protocol.validate(query, policy.query_schema(names))
     except ValueError as error:

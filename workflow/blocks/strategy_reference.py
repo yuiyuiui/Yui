@@ -15,11 +15,13 @@ REFERENCE_NOTICE = ('Reference only. The recorded Lean and Mathlib versions desc
 _ROLES = {
     'basis-authoring': ('basis',), 'basis-frontier': ('basis',),
     'interface-authoring': ('basis', 'lean'), 'interface': ('basis', 'lean'),
-    'plan': ('lean',), 'proof': ('lean',),
+    'plan': ('lean',), 'proof': ('lean',), 'audit-b-assembly': ('lean',),
 }
 
 
-def banks_for(phase, arm):
+def banks_for(phase, arm, *, connection_author=False):
+    if phase == 'audit-b-assembly' and not connection_author:
+        return ()
     return _ROLES.get(phase, ()) if arm == 'yui' else ()
 
 

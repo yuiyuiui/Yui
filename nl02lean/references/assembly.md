@@ -28,6 +28,10 @@ feedback. It may read its own checked proof bodies. Other cases, developer
 history and hidden reference proofs remain unavailable. Do not preload all
 background notes; retain their node-local reference locations.
 
+The Yui connection author may use [consult_strategy](obstacle-routing.md)
+to read the Lean catalog on demand. Assembly sends no automatic strategy
+advice. Each repair still requires the usual export and kernel checks.
+
 ## Connection rules
 
 1. **Close the implementation DAG.** Use the frozen topological order and exact

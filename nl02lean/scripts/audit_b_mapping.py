@@ -39,6 +39,9 @@ signatures and dependencies. Normal final acceptance is a
 machine check inheriting frozen pre-proof semantics; only proof-valid interface
 drift may open B-final. Routine correctable mapping,
 library application or diagnostic issues are local implementation work.
+For an implementation obstacle you may browse the Lean catalog with
+consult_strategy({"bank":"lean"}) and request specific cards by ID.
+Check any advice against the frozen problem. No lookup is required.
 Preserve your draft and use the exact candidate number in feedback. The
 read_assembly_feedback tool pages your own generated source and complete
 compiler/mechanical records; do not stop merely because a short excerpt ends.
@@ -295,10 +298,14 @@ class AssemblyStage(ArtifactStage):
            'compiler_stdout':'compiler.json','compiler_stderr':'compiler.json',
            'assembly_stdout':'assembly-compiler.json','assembly_stderr':'assembly-compiler.json'}
 
+    @property
+    def connection_author(self):
+        # ArtifactStage registers optional tools during its own initialization.
+        return self.artifact_phase=='audit-b-assembly' and isinstance(self.validator,MappingContract)
+
     def __init__(self,*args,**kwargs):
         super().__init__(*args,**kwargs)
         kinds=['mapping','feedback',*self.FILES]
-        self.connection_author=self.artifact_phase=='audit-b-assembly' and isinstance(self.validator,MappingContract)
         if self.connection_author:
             for tool in self.tools:
                 if tool['name'] in self.EXPORT_TOOLS:

@@ -10,7 +10,9 @@ import unittest
 from unittest.mock import patch
 
 import audit_b_mapping as mapping
+import native_client
 import pilot_common
+import strategy_bank as bank
 
 from audit_b_fixtures import fixture
 from final_acceptance_fixtures import frozen_case
@@ -273,6 +275,72 @@ class PostprocessingTests(unittest.TestCase):
         self.assertFalse(failed['accepted'])
         self.assertIn('1800',failed['error'])
         return stage,value,frozen
+
+    def test_connection_author_consults_only_lean_without_changing_proof_state(self):
+        with patch.object(bank,'_consult_bank',wraps=bank._consult_bank) as lookup, \
+                patch.object(bank,'search',side_effect=AssertionError('No ranked search')), \
+                patch.object(bank,'freeze_native_timeout_policy',side_effect=AssertionError('No automatic ST020')), \
+                patch.object(bank,'native_timeout_feedback',side_effect=AssertionError('No automatic advice')):
+            stage,_,_=self.failed_connection()
+            lookup.assert_not_called()
+            self.assertIn('consult_strategy',stage.tool_names)
+            self.assertNotIn('find_strategies',stage.tool_names)
+            tools=native_client.thread_parameters(stage)['dynamicTools']
+            tool,=[row for row in tools if row['name']=='consult_strategy']
+            self.assertEqual(tool['inputSchema']['properties']['bank']['enum'],['lean'])
+            self.assertEqual(set(stage.strategy_banks),{'lean'})
+            self.assertIsNone(stage.native_timeout_snapshot)
+            log=stage.logs/'tools.jsonl'
+            def state():
+                return ({p:mapping.ir.digest(p) for p in self.root.rglob('*') if p.is_file() and p!=log},
+                        stage.validator.attempt,dict(stage.validator.checked),dict(stage.validator.timeouts),
+                        stage.accepted,stage.last_diagnostic,stage.lean_calls,stage.api_calls)
+            before=state()
+            with patch.object(mapping.audit_b,'build',side_effect=AssertionError('Lookup ran Audit B')), \
+                    patch.object(pilot_common,'_run_lean',side_effect=AssertionError('Lookup ran Lean')):
+                catalog=stage.dispatch('consult_strategy',{'bank':'lean'})
+                cards=stage.dispatch('consult_strategy',{'bank':'lean','ids':['ST020']})
+                denied=stage.dispatch('consult_strategy',{'bank':'basis','ids':['ST021']})
+            self.assertEqual(lookup.call_count,2)
+            self.assertEqual(denied['status'],'invalid_query')
+            self.assertIn('ST020',{row['id'] for row in catalog['catalog']})
+            self.assertEqual(cards['cards'][0]['id'],'ST020')
+            for reply in (catalog,cards):
+                self.assertTrue(reply['reference_only'])
+                self.assertEqual(reply['revision'],stage.strategy_banks['lean']['source'])
+                self.assertNotIn('accepted',reply)
+                self.assertNotIn('stage_complete',reply)
+            self.assertEqual(state(),before)
+            self.assertIsNone(stage.accepted)
+            reads=[json.loads(line) for line in log.read_text().splitlines()]
+            self.assertEqual([r['result'] for r in reads if r['tool']=='consult_strategy'],[catalog,cards,denied])
+
+    def test_connection_lookup_rejects_diagnosis_review_and_direct_roles(self):
+        import proof_diagnosis
+        diagnostic=mapping.protocol.Contract(proof_diagnosis.artifact_schema(),lambda value: {})
+        validator,_,_=self.prepared()
+        cases=[
+            (mapping.AssemblyStage,'interface-proof-diagnosis',diagnostic,'yui'),
+            (mapping.AssemblyStage,'interface-proof-diagnosis',validator,'yui'),
+            (mapping.AssemblyStage,'audit-b-assembly',diagnostic,'yui'),
+            (mapping.ArtifactStage,'audit-b-assembly',None,'yui'),
+            (mapping.ArtifactStage,'audit-b-semantic-review',None,'yui'),
+            (mapping.AssemblyStage,'audit-b-assembly',validator,'direct')]
+        with patch.object(bank,'reference_bindings',side_effect=AssertionError('Unauthorized bank binding')):
+            for i,(cls,phase,contract,arm) in enumerate(cases):
+                with self.subTest(role=i,phase=phase,arm=arm):
+                    stage=cls(self.root/f'role-{i}','Isolated role.',phase=phase,arm=arm,
+                              library=False,validator=contract)
+                    self.addCleanup(stage.release_resources,'USER_CANCELLED')
+                    self.assertNotIn('consult_strategy',stage.tool_names)
+                    tools=native_client.thread_parameters(stage)['dynamicTools']
+                    self.assertNotIn('consult_strategy',{t['name'] for t in tools})
+                    query={'bank':'lean','ids':['ST020']}
+                    denied=stage.dispatch('consult_strategy',query)
+                    self.assertIn('error',denied)
+                    self.assertFalse(denied['accepted'])
+                    self.assertEqual(bank.consult(stage,query)['status'],'invalid_query')
+                    self.assertIsNone(stage.accepted)
 
     def test_local_timings_and_real_probes_leave_formal_submission_unchecked(self):
         import execution_state

@@ -11,9 +11,11 @@ the current task. Submitting without any lookup requires no acknowledgement.
 Foundation planning and frontier authors can request the
 [foundation catalog](../../nl0/basis-bank/README.md). Lean interface authors
 can consult either catalog. Lean proof authors (including private foundation
-proof workers) have the implementation catalog. Independent reviews and the
-direct control arm receive neither tool. New cases bind the catalogs, cards
-and evidence with their runtime. The role's tool log records each actual read.
+proof workers) and the Yui connection author can consult the Lean catalog
+only. Independent diagnostic roles, reviewers and the direct control arm
+have no catalog access. New cases freeze the optional catalogs, cards
+and evidence separately from the executable snapshot. The role's tool log
+records each actual read.
 
 ## Automatic native resource feedback
 
