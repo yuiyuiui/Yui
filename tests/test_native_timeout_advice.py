@@ -42,6 +42,7 @@ def heartbeat_timeout():
 class NativeTimeoutAdviceTests(unittest.TestCase):
     def setUp(self):
         self.temp=tempfile.TemporaryDirectory(prefix='native-timeout-advice-')
+        self.addCleanup(self.temp.cleanup)  # Close registered recorders before removing their logs.
         self.root=Path(self.temp.name);self.stages=[]
         for name in ('source.json','contract.json'):
             shutil.copyfile(harness_support.FIXTURES/'lean/examples/case1_norm_sup'/name,
@@ -50,12 +51,87 @@ class NativeTimeoutAdviceTests(unittest.TestCase):
 
     def tearDown(self):
         for stage in self.stages:shutil.rmtree(stage.work,ignore_errors=True)
-        self.temp.cleanup()
 
     def stage(self,arm='yui',**kwargs):
         stage=model_pilot.Stage(self.root/f'stage-{len(self.stages)}',self.cp,'proof',None,
                                self.plan,'T001',instruction_arm=arm,**kwargs)
         self.stages.append(stage);return stage
+
+    def test_interrupted_launch_retains_only_yui_author_drafts(self):
+        from types import SimpleNamespace
+        class PowerLoss(BaseException):pass
+        for arm,private in [('yui',False),('yui',True),('direct',False)]:
+            for tool in ('check_transition','submit_transition','check_auxiliary'):
+                with self.subTest(arm=arm,private=private,tool=tool):
+                    stage=self.stage(arm,private_worker=private)
+                    kind='auxiliary' if tool=='check_auxiliary' else 'proof'
+                    path=stage.logs/'lean-drafts'/f'{kind}-0001.json'
+                    args={'proof':LIFT}
+                    if kind=='auxiliary':args['statement']=stage.bound_packet['target']
+                    at_launch=[]
+                    def launch(*args,**kwargs):
+                        at_launch.append(ir.load(path) if path.exists() else None)
+                        return SimpleNamespace(pid=123,returncode=None)
+                    with patch.object(pilot_common,'subprocess') as native, \
+                            patch.object(pilot_common,'capture_process',return_value={'pid':123}), \
+                            patch.object(pilot_common,'terminate_owned',return_value=True), \
+                            patch('run_resources.register_child',side_effect=PowerLoss):
+                        native.Popen.side_effect=launch
+                        with self.assertRaises(PowerLoss):stage.dispatch(tool,args)
+                    self.assertIsNone(stage.accepted)
+                    self.assertFalse(stage.local_helpers)
+                    self.assertFalse((stage.logs/'local-helpers.json').exists())
+                    if arm=='direct':
+                        self.assertEqual(at_launch,[None])
+                        self.assertFalse(path.exists())
+                        continue
+                    expected={'statement':stage.bound_packet['target'],'proof':LIFT,'check':{'status':'CHECK_PENDING'}}
+                    if kind=='proof':expected['proof_package']=LIFT
+                    self.assertEqual(at_launch,[expected])
+                    self.assertEqual(ir.load(path),expected)
+                    self.assertEqual(stage.own_lean_drafts[kind],{1:expected})
+
+    def test_deadline_before_first_launch_consumes_no_draft(self):
+        import execution_state as execution, lean_timeout_policy as policy, time
+        for scope in ('stage','case'):
+            for when in ('environment','snapshot','draft'):
+                with self.subTest(scope=scope,when=when):
+                    stage=self.stage()
+                    recorder=execution.Recorder(self.root/f'{scope}-{when}','limits',model_pilot.concurrency.resolve(1))
+                    self.addCleanup(recorder.close,'CONTROL_FINISHED')
+                    def expire():
+                        if scope=='stage':policy.stage_deadline.set(time.monotonic()-1)
+                        else:recorder.deadline=time.monotonic()-1
+                    target,method=(pilot_common,'lean_env') if when=='environment' else (recorder,'lean_started')
+                    prepare=getattr(target,method)
+                    def delayed(*args,**kwargs):
+                        result=prepare(*args,**kwargs)
+                        if when!='draft':expire()
+                        return result
+                    writes=[]
+                    atomic=execution.atomic
+                    def save(path,value):
+                        atomic(path,value)
+                        if Path(path).parent==stage.logs/'lean-drafts':
+                            writes.append(value['check'])
+                            if when=='draft':expire()
+                    error=TimeoutError if scope=='stage' else execution.CaseDeadlineExceeded
+                    with execution.activate(recorder,'T001'),patch.object(execution,'atomic',side_effect=save), \
+                            patch.object(target,method,side_effect=delayed),patch.object(pilot_common,'subprocess') as native:
+                        with self.assertRaises(error):
+                            if scope=='case':
+                                stage.dispatch('check_auxiliary',{'statement':stage.bound_packet['target'],'proof':LIFT})
+                            else:stage.dispatch('submit_transition',{'proof':LIFT})
+                        native.Popen.assert_not_called()
+                    self.assertEqual(writes,[{'status':'CHECK_PENDING'}] if when=='draft' else [])
+                    self.assertFalse(list((stage.logs/'lean-drafts').glob('*')))
+                    self.assertEqual(stage.own_lean_drafts,{'proof':{},'auxiliary':{}})
+                    self.assertEqual(stage.lean_calls,0)
+                    self.assertIsNone(stage.accepted)
+                    if when!='environment':
+                        task=recorder.state['tasks']['T001']
+                        self.assertEqual(ir.load(task['latest_lean_check']['log_path'])['status'],'NOT_STARTED')
+                        self.assertFalse(task.get('last_target_check'))
 
     def test_private_author_uses_the_same_binding_for_lookup_and_st020(self):
         core=self.root/'runtime'

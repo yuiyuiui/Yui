@@ -330,19 +330,59 @@ class ProofRepairTests(unittest.TestCase):
         self.assertEqual(result['task_outcome'],'PROOF_DIAGNOSIS_REQUIRED')
         self.assertFalse(result['temporary_workspace_removed']);self.assertTrue(stage.work.exists());self.assertFalse((stage.logs/'accepted.json').exists())
 
-    def test_warm_repair_restores_only_own_drafts_without_inheriting_acceptance(self):
-        import proof_reuse,run_graph
-        stage=self.stage()
-        with patch.object(ir,'check',return_value={'exit_code':1,'stdout':'actual own fixture error'}):
-            stage.dispatch('check_transition',{'proof':'exact h_H001'})
-        stage.dispatch('report_proof_obstruction',dict(self.report(),candidates=[{'kind':'proof','candidate':1}]))
+    def repair_origin(self,stage,status):
+        import run_graph
         previous=self.root/'repair-origin';ir.write(self.root/'plan.json',self.plan)
         run_graph.package(self.cpath,self.root/'plan.json',previous)
         old=previous/'workers/T001';shutil.copytree(stage.logs,old)
         ir.write(old/'prompt.txt',json.loads(stage.prompt()))
-        ir.write(old/'result.json',{'status':'REPAIR_REQUESTED','model':stage.model,'model_selection':stage.model_selection,
+        ir.write(old/'result.json',{'status':status,'model':stage.model,'model_selection':stage.model_selection,
             'temporary_workspace_removed':True,'isolation_violation':False,'execution_health':'NO_RECORDED_FAULT',
             'exposure':{'status':'NATIVE-CODEX-CONTEXT-CHECK-PASSED','configured_model':stage.model,'errors':[]}})
+        return previous
+
+    def test_pending_draft_survives_interruption_without_a_verdict(self):
+        import proof_reuse
+        class PowerLoss(BaseException):pass
+        stage=self.stage()
+        native=ir.run_lean
+        def interrupt(*args,**kwargs):
+            native(*args,**kwargs)
+            raise PowerLoss  # No result reached the author.
+        with patch.object(ir,'run_lean',side_effect=interrupt),self.assertRaises(PowerLoss):
+            stage.dispatch('submit_transition',{'proof':LIFT,'timeout_seconds':0.05})
+        previous=self.repair_origin(stage,'REPAIR_WAIT')
+        path=previous/'workers/T001/lean-drafts/proof-0001.json'
+        self.assertEqual(ir.load(path)['check'],{'status':'CHECK_PENDING'})
+        current=self.stage()
+        proof_reuse.restore_repair_drafts(current,previous)
+        draft=current.dispatch('read_lean_draft',dict(kind='proof',candidate=1,start=1,end=20))
+        self.assertEqual(draft['proof'],LIFT)
+        self.assertEqual(draft['actual_check']['status'],'RETAINED_UNACCEPTED_CANDIDATE')
+        self.assertEqual(current.own_lean_drafts['proof'][1]['previous_check'],{'status':'CHECK_PENDING'})
+        for author in (stage,current):
+            self.assertIsNone(author.accepted)
+            self.assertFalse(author.local_helpers)
+            self.assertFalse((author.logs/'accepted.json').exists())
+            with self.assertRaisesRegex(ir.Invalid,'failed own-context check'):
+                proof_repair.obstruction(author,dict(self.report(),layer='interface',
+                    candidates=[{'kind':'proof','candidate':1}]))
+        accepted=current.dispatch('submit_transition',{'edit':{'base':1}})
+        self.assertTrue(accepted['stage_complete'],accepted)
+        self.assertEqual((accepted['candidate'],current.lean_calls),(2,1))
+        path.write_text('{"proof":')
+        fresh=self.stage()
+        with self.assertRaises(ValueError):proof_reuse.restore_repair_drafts(fresh,previous)
+        self.assertIsNone(fresh.accepted)
+        self.assertEqual(fresh.own_lean_drafts['proof'],{})
+
+    def test_warm_repair_restores_only_own_drafts_without_inheriting_acceptance(self):
+        import proof_reuse
+        stage=self.stage()
+        with patch.object(ir,'check',return_value={'exit_code':1,'stdout':'actual own fixture error'}):
+            stage.dispatch('check_transition',{'proof':'exact h_H001'})
+        stage.dispatch('report_proof_obstruction',dict(self.report(),candidates=[{'kind':'proof','candidate':1}]))
+        previous=self.repair_origin(stage,'REPAIR_REQUESTED')
         ir.write(previous/'workers/T002/lean-drafts/proof-0001.json',{'proof':'SIBLING_CANARY'})
         current=self.stage();receipt=proof_reuse.restore_repair_drafts(current,previous)
         self.assertIn('Warm own-node repair',receipt['scope']);self.assertIsNone(current.accepted)

@@ -27,9 +27,8 @@ def export_timeout(limit):
 class PostprocessingTests(unittest.TestCase):
     def setUp(self):
         self.temp=tempfile.TemporaryDirectory(prefix='yui-postprocessing-control-')
+        self.addCleanup(self.temp.cleanup)  # Let recorders finish writing before removing their logs.
         self.root=Path(self.temp.name)
-
-    def tearDown(self):self.temp.cleanup()
 
     def connection(self):
         workflow=frozen_case(self.root/'case')
@@ -390,6 +389,7 @@ class PostprocessingTests(unittest.TestCase):
             self.assertEqual(stage.validator.attempt,1)
             self.assertFalse(stage.validator.checked)
             self.assertFalse(stage.local_helpers)
+            self.assertFalse((stage.logs/'lean-drafts').exists())
             self.assertFalse((recorder.root/'native-local-checks').exists())
             self.assertFalse((recorder.root/'compiled-proofs').exists())
             build.assert_not_called()
@@ -397,6 +397,7 @@ class PostprocessingTests(unittest.TestCase):
             final=stage.dispatch('submit_draft',{'artifact':value})
             self.assertTrue(final['stage_complete'],final)
             self.assertEqual(final['validation']['status'],'AUDIT-B-MECHANICAL-PASSED')
+            self.assertFalse((stage.logs/'lean-drafts').exists())
             self.assertEqual(build.call_count,1)
             self.assertEqual(sources[2][0],'Check.lean')
             self.assertTrue(sources[3][0].startswith('YuiProof'))

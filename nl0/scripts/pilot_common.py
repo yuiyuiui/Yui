@@ -7,13 +7,16 @@ import os
 import subprocess
 import sys
 import time
+from contextvars import ContextVar
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 from runtime_config import load_lock
 from execution_state import current, Cancelled, terminate_owned, capture_process, ProcessIdentityUnconfirmed
 
-
+# A local author request can span multiple native checks. Only the first launch
+# prepares its draft and owns the rollback if no process starts.
+before_lean_launch = ContextVar('before_lean_launch', default=None)
 
 
 def lean_paths(extra: list[Path] = (), *, library_paths=None) -> list[str]:
@@ -137,6 +140,7 @@ def _run_lean(file, work, *, extra, sandbox, output, timeout, stage_limited, mod
         lean_timeout_policy.stage_remaining()
     check = recorder.lean_started(task,file) if recorder else None
     process = None; owner = None; launched = None
+    rollback = None
     observed_stdout = observed_stderr = ''
     def stop_native(native, *, diagnose=True):
         def confirm():
@@ -154,8 +158,14 @@ def _run_lean(file, work, *, extra, sandbox, output, timeout, stage_limited, mod
         return stopped
     try:
         native_workspace.record(work, confirmed=False, phase='launching')
-        # Saving the source snapshot can consume the rest of either budget.
+        # Both the native source snapshot and a draft write can exhaust a budget.
         try:
+            prepare = before_lean_launch.get()
+            if prepare is not None:
+                if recorder:recorder.check(task)
+                lean_timeout_policy.stage_remaining()
+                before_lean_launch.set(None)
+                rollback = prepare()
             if recorder:recorder.check(task)
             started = time.monotonic()
             left = lean_timeout_policy.stage_remaining()
@@ -235,6 +245,8 @@ def _run_lean(file, work, *, extra, sandbox, output, timeout, stage_limited, mod
         native_workspace.record(work,confirmed=bool(stopped),
             phase='exited' if process is not None and stopped else 'not-started' if stopped else 'cleanup-unconfirmed',
             process=owner or launched,exit_code=process.returncode if process is not None else None)
+        if process is None and rollback is not None:
+            rollback()
         if not stopped:
             (work/'output/native-retained.stdout').write_text(observed_stdout)
             (work/'output/native-retained.stderr').write_text(observed_stderr)

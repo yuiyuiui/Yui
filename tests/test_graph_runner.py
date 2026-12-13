@@ -10,6 +10,11 @@ import run_graph
 from lean_fixtures import shared_fixture as fixture, LIFT, SUP
 
 
+def draft_writes(writer,stage):
+    return [(Path(call.args[0]).name,call.args[1]['check']) for call in writer.call_args_list
+            if Path(call.args[0]).parent==stage.logs/'lean-drafts']
+
+
 class PackagingTests(unittest.TestCase):
     def setUp(self):
         self.temp = Path(tempfile.mkdtemp(prefix='graph-package-'))
@@ -56,11 +61,74 @@ class PackagingTests(unittest.TestCase):
             with patch.object(ir, 'run_lean', wraps=ir.run_lean) as native:
                 independent = ir.check(self.cpath, self.plan, {'T001': LIFT}, only='T001')
                 self.assertTrue(ir.native_succeeded(independent), independent)
-                submitted = stage.dispatch('submit_transition', {'edit': {'base': 1}, 'timeout_seconds': 180})
+                with patch.object(execution_state,'atomic',wraps=execution_state.atomic) as writes:
+                    submitted = stage.dispatch('submit_transition', {'edit': {'base': 1}, 'timeout_seconds': 180})
                 self.assertTrue(submitted['stage_complete'], submitted)
                 self.assertTrue(submitted['native_reused'])
                 self.assertEqual(submitted['candidate'], 2)
                 self.assertEqual(native.call_count, 1)
+                self.assertEqual(draft_writes(writes,stage),[('proof-0002.json',stage.own_lean_drafts['proof'][2]['check'])])
+
+    def test_native_timeout_finishes_one_draft_and_blocks_an_unchanged_submit(self):
+        import execution_state, model_pilot
+        stage=model_pilot.Stage(self.temp/'timed',self.cpath,'proof',None,self.plan,'T001')
+        self.addCleanup(stage.release_resources,'USER_CANCELLED')
+        with patch.object(execution_state,'atomic',wraps=execution_state.atomic) as writes, \
+                patch.object(ir,'run_lean',wraps=ir.run_lean) as native:
+            first=stage.dispatch('check_transition',{'proof':LIFT,'timeout_seconds':0.05})
+            self.assertEqual(first['error_kind'],'LEAN_TIMEOUT')
+            blocked=stage.dispatch('submit_transition',{'edit':{'base':1},'timeout_seconds':0.05})
+            self.assertEqual(blocked['prior_candidate'],1)
+        self.assertEqual((native.call_count,stage.lean_calls),(1,1))
+        path=stage.logs/'lean-drafts/proof-0001.json'
+        self.assertEqual(list(path.parent.iterdir()),[path])
+        row=ir.load(path)
+        self.assertEqual(stage.own_lean_drafts['proof'],{1:row})
+        self.assertEqual(row['check']['status'],'LEAN-CHECK-FAILED')
+        self.assertTrue(row['check']['timed_out'])
+        self.assertEqual(draft_writes(writes,stage),[(path.name,{'status':'CHECK_PENDING'}),(path.name,row['check'])])
+
+    def test_helper_prefix_survives_unstarted_target_and_only_one_draft_is_finalized(self):
+        import execution_state as execution, lean_timeout_policy, model_pilot, time
+        stage=model_pilot.Stage(self.temp/'prefix',self.cpath,'proof',None,self.plan,'T001')
+        self.addCleanup(stage.release_resources,'USER_CANCELLED')
+        recorder=self.owned_recorder()
+        args={'statement':stage.bound_packet['target'],'proof':LIFT}
+        checks=[]
+        start=recorder.lean_started
+        def snapshot(*args):
+            row=start(*args)
+            checks.append(row['log_path'])
+            if len(checks)==2:lean_timeout_policy.stage_deadline.set(time.monotonic()-1)
+            return row
+        with execution.activate(recorder,'T001'),patch.object(recorder,'lean_started',side_effect=snapshot), \
+                patch.object(execution,'atomic',wraps=execution.atomic) as writes:
+            with self.assertRaisesRegex(TimeoutError,'Stage deadline'):
+                stage.dispatch('check_auxiliary',args)
+        self.assertEqual(len(checks),2)
+        self.assertTrue(ir.native_succeeded(ir.load(checks[0])))
+        self.assertEqual(ir.load(checks[1])['status'],'NOT_STARTED')
+        row=ir.load(stage.logs/'lean-drafts/auxiliary-0001.json')
+        self.assertEqual(row,stage.own_lean_drafts['auxiliary'][1])
+        self.assertEqual(row['proof'],LIFT)
+        self.assertEqual(row['check']['status'],'UNFINISHED')
+        self.assertNotIn('exit_code',row['check'])
+        self.assertEqual(draft_writes(writes,stage),[('auxiliary-0001.json',{'status':'CHECK_PENDING'}),
+                                                   ('auxiliary-0001.json',row['check'])])
+        self.assertFalse(stage.local_helpers)
+        self.assertFalse((stage.logs/'local-helpers.json').exists())
+        with execution.activate(recorder,'T001'),patch.object(execution,'atomic',wraps=execution.atomic) as writes:
+            checked=stage.dispatch('check_auxiliary',args)
+            self.assertTrue(checked['auxiliary_valid'],checked)
+            self.assertEqual(checked['native_calls'],1)
+            cached=stage.dispatch('check_auxiliary',dict(args,replace=checked['helper']['name']))
+            self.assertEqual(cached['native_calls'],0)
+        self.assertEqual((checked['candidate'],cached['candidate']),(2,3))
+        self.assertEqual([(file,check.get('status'),check.get('auxiliary_valid')) for file,check in draft_writes(writes,stage)],
+                         [('auxiliary-0002.json','CHECK_PENDING',None),('auxiliary-0002.json',None,True),
+                          ('auxiliary-0003.json',None,True)])
+        self.assertEqual(len(stage.local_helpers),1)
+        self.assertIsNone(stage.accepted)
 
     def test_timeout_recheck_follows_the_checked_helper_source(self):
         import model_pilot, pilot_common
@@ -114,6 +182,11 @@ class PackagingTests(unittest.TestCase):
         self.assertEqual(stage.own_lean_drafts['proof'][1]['proof'], broken)
         expected = broken.replace('exact True.intro', LIFT)
         self.assertEqual(stage.accepted['proof'], expected)
+        for number in range(1,5):
+            row=ir.load(stage.logs/'lean-drafts'/f'proof-{number:04d}.json')
+            self.assertEqual(row,stage.own_lean_drafts['proof'][number])
+            self.assertEqual(row['check']['status'],'LEAN-CHECK-FAILED' if number<=2 else 'LOCAL-PROOF-CHECKED')
+            self.assertEqual(row['check']['stage_complete'],number==4)
         independent = ir.check(self.cpath, self.plan, {'T001': expected}, only='T001')
         self.assertEqual(independent['lean_sha256'],
                          stage.own_lean_drafts['proof'][final['candidate']]['check']['lean_sha256'])

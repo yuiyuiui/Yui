@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 import queue
 import shutil
@@ -32,7 +32,7 @@ import native_carrier as carrier
 import graph_repair
 import runtime_config
 from native_client import OUTPUT_POLICY, PROVIDER_WAIT_POLICY
-from pilot_common import sha256, load_lock as runtime_lock
+from pilot_common import before_lean_launch, sha256, load_lock as runtime_lock
 
 REMOTE_RETRY_POLICY = carrier.REMOTE_RETRY_POLICY
 REPORTED_OBSTACLES = {'SUBSTANTIVE_GAP','SUSPECTED_GAP','SOURCE_UNAVAILABLE','MISSING_SOURCE_STATEMENT',
@@ -295,6 +295,37 @@ class Stage(carrier.NativeCarrier):
                           timeout=timeout, **options)
         return result, identity
 
+    @contextmanager
+    def _candidate_draft(self, kind, record):
+        """Reserve a path for this request. Only a launch or a result consumes it."""
+        rows = self.own_lean_drafts[kind]
+        number = max(rows, default=0) + 1
+        path = self.logs/'lean-drafts'/f'{kind}-{number:04d}.json'
+
+        def save(check):
+            row = {**record, 'check': dict(check)}
+            execution.atomic(path, row)
+            rows[number] = row
+
+        def pending():
+            save({'status': 'CHECK_PENDING'})
+            def not_started():
+                path.unlink()
+                del rows[number]
+            return not_started
+
+        enabled = self.mode == 'proof' and self.instruction_arm == 'yui'
+        token = before_lean_launch.set(pending if enabled else None)
+        try:
+            yield number, save
+        except (TimeoutError, execution.Cancelled) as error:
+            # A later helper check may lose its budget after the prefix ran.
+            if number in rows:
+                save({'status': 'UNFINISHED', 'reason': str(error)})
+            raise
+        finally:
+            before_lean_launch.reset(token)
+
     def dispatch_tool(self, name, args):
         observed_args = args
         if name in ('search_mathlib','read_mathlib'):
@@ -302,7 +333,7 @@ class Stage(carrier.NativeCarrier):
             self.observe_proof_progress(name,args,result)
             return result
         begin = time.monotonic()
-        record=None;record_path=None
+        save_draft=None
         try:
             if self.accepted or self.repair_request:
                 raise ir.Invalid('stage already closed; no overwrite')
@@ -369,11 +400,10 @@ class Stage(carrier.NativeCarrier):
                 observed_args = {'proof': value}
                 import local_helpers
                 packaged=local_helpers.package(self.cpath,self.plan,self.step,value,self.local_helpers)
-                result, identity = self._check_transition(packaged, revisions, requested)
-                number=len(self.own_lean_drafts['proof'])+1
-                record={'proof':value,'statement':self.plan['steps'][next(i for i,s in enumerate(self.plan['steps']) if s['id']==self.step)]['statement'],
-                        'proof_package':packaged}
-                self.own_lean_drafts['proof'][number]=record;record_path=self.logs/'lean-drafts'/f'proof-{number:04d}.json'
+                record={'proof':value,'statement':self.bound_packet['target'],'proof_package':packaged}
+                with self._candidate_draft('proof',record) as (number,save):
+                    result, identity = self._check_transition(packaged, revisions, requested)
+                save_draft=save
                 self.lean_calls += 1
                 result['candidate']=number
                 if (identity is not None and result.get('timeout_seconds') is not None
@@ -386,12 +416,11 @@ class Stage(carrier.NativeCarrier):
             elif name in {'dispatch_helpers','helper_status','collect_helper','wait_for_helpers'} and name in self.tool_names:
                 result=self.helper_work.dispatch(name,args)
             elif self.mode=='proof' and name=='check_auxiliary':
-                number=len(self.own_lean_drafts['auxiliary'])+1
                 record={'statement':args['statement'],'proof':args['proof']}
                 if 'replace' in args:record['replace']=args['replace']
-                self.own_lean_drafts['auxiliary'][number]=record;record_path=self.logs/'lean-drafts'/f'auxiliary-{number:04d}.json'
                 import local_helpers
-                result,helper=local_helpers.check_edit(self,args,number)
+                with self._candidate_draft('auxiliary',record) as (number,save_draft):
+                    result,helper=local_helpers.check_edit(self,args,number)
                 result['candidate']=number
                 if helper is not None:
                     result['helper']=local_helpers.callable_helper(self,helper)
@@ -427,12 +456,12 @@ class Stage(carrier.NativeCarrier):
                 result.update(stage_complete=False, prior_candidate=e.candidate,
                     next_action='Use read_lean_draft to review the prior check. Repair the proof or helpers, or select a different effective timeout_seconds if measurements justify it.')
             self.last_diagnostic=str(e)[:14000]
-        self.observe_proof_progress(name,observed_args,result)
-        if record is not None:
-            record['check']=dict(result);ir.write(record_path,record)
+        if save_draft is not None:
+            save_draft(result)
             recorder=getattr(self,'execution',None)
             if recorder and name in {'check_transition','submit_transition'} and 'exit_code' in result:
                 recorder.target_checked(self.execution_task,result,source=name)
+        self.observe_proof_progress(name,observed_args,result)
         carrier.append(self.logs/'tools.jsonl',{'tool':name,'arguments':args,'result':result,
                                                'wall_seconds':time.monotonic()-begin})
         # Keep owner oracle signatures out of compiler feedback for interface work.

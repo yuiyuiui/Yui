@@ -139,10 +139,38 @@ class LocalHelperTests(unittest.TestCase):
         try:
             result=stage.dispatch('check_auxiliary',{'statement':'False','proof':'exact True.intro'})
             self.assertFalse(result['auxiliary_valid'])
+            row=ir.load(stage.logs/'lean-drafts/auxiliary-0001.json')
+            self.assertEqual(row['check']['native_calls'],2)
+            self.assertFalse(row['check']['auxiliary_valid'])
+            self.assertNotEqual(row['check']['exit_code'],0)
             self.assertEqual(stage.local_helpers,[])
             self.assertIsNone(stage.accepted)
         finally:shutil.rmtree(stage.work,ignore_errors=True)
         self.assertEqual(ir.local_packet(self.cp,self.plan,'T001')['target'],self.plan['steps'][0]['statement'])
+
+    def test_helper_replacement_retains_the_request_when_a_dependent_times_out(self):
+        import execution_state
+        stage=model_pilot.Stage(self.root/'replace-helper',self.cp,'proof',None,self.plan,'T001')
+        self.addCleanup(stage.release_resources,'USER_CANCELLED')
+        stage.local_helpers=copy.deepcopy(self.proof['helpers'])
+        registry=stage.logs/'local-helpers.json'
+        ir.write(registry,stage.local_helpers)
+        first,second=stage.local_helpers
+        args=dict(statement=first['statement'],replace=first['name'],proof='intro r\nexact (enorm_eq_iff_norm_eq).2 (h_H001 r)')
+        with patch.object(stage,'lean_timeout',side_effect=[stage.lean_timeout(),0.05]), \
+                patch.object(execution_state,'atomic',wraps=execution_state.atomic) as writes:
+            result=stage.dispatch('check_auxiliary',args)
+        self.assertEqual(result['failed_helper'],second['name'])
+        self.assertTrue(result['timed_out'])
+        path=stage.logs/'lean-drafts/auxiliary-0001.json'
+        row=ir.load(path)
+        self.assertEqual([call.args[1] for call in writes.call_args_list if call.args[0]==path],
+                         [{**args,'check':{'status':'CHECK_PENDING'}},row])
+        self.assertEqual(row,{**args,'check':stage.own_lean_drafts['auxiliary'][1]['check']})
+        self.assertEqual(row['check']['failed_helper'],second['name'])
+        self.assertEqual(list(path.parent.iterdir()),[path])
+        self.assertEqual(ir.load(registry),self.proof['helpers'])
+        self.assertEqual(stage.local_helpers,self.proof['helpers'])
 
     def test_checked_helpers_remain_discoverable_without_becoming_premises(self):
         self.assertEqual(len(self.proof['helpers']),2)
