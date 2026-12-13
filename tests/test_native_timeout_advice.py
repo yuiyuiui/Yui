@@ -11,15 +11,26 @@ from unittest.mock import patch
 import controller_common
 import ir
 import model_pilot
+import pilot_common
 import run_graph
+import runtime_config
 import strategy_bank as bank
-from lean_fixtures import norm_plan
+from lean_fixtures import LIFT, norm_plan
+
+
+REVISED = 'intro r\nexact (enorm_eq_iff_norm_eq).2 (h_H001 r)'
 
 
 def wall_timeout():
     return dict(exit_code=124,stdout='',stderr='Retained native timeout diagnostic.',
                 timed_out=True,error_kind='LEAN_TIMEOUT',timeout_scope='native_call',
                 timeout_seconds=300,status='LEAN-CHECK-FAILED')
+
+
+def native_timeout(file,work,**options):
+    limit=options['timeout']
+    return dict(wall_timeout(),timeout_seconds=limit,wall_seconds=limit,
+                native_limits={'timeout_seconds':limit,'max_heartbeats':runtime_config.native_heartbeats()})
 
 
 def heartbeat_timeout():
@@ -46,11 +57,131 @@ class NativeTimeoutAdviceTests(unittest.TestCase):
                                self.plan,'T001',instruction_arm=arm,**kwargs)
         self.stages.append(stage);return stage
 
+    def test_timeout_then_unchanged_submit_keeps_the_original_check(self):
+        import execution_state
+        import native_workspace
+        stage=self.stage()
+        recorder=execution_state.Recorder(self.root/'run','transition',model_pilot.concurrency.resolve(1))
+        self.addCleanup(recorder.close,'CONTROL_FINISHED')
+        stage.execution=recorder;stage.execution_task='T001'
+        with execution_state.activate(recorder,'T001'), \
+                patch.object(pilot_common,'_run_lean',side_effect=native_timeout) as native, \
+                patch.object(native_workspace,'temporary',wraps=native_workspace.temporary) as workspace, \
+                patch.object(recorder,'target_checked',wraps=recorder.target_checked) as checked:
+            first=stage.dispatch('check_transition',{'proof':LIFT})
+            self.assertEqual(first['error_kind'],'LEAN_TIMEOUT')
+            self.assertEqual(first['timeout_seconds'],1200)
+            proof=stage.logs/'lean-drafts/proof-0001.json'
+            saved=proof.read_bytes()
+            last=deepcopy(recorder.state['tasks']['T001']['last_target_check'])
+            progress=stage.proof_progress.metadata()
+            blocked=stage.dispatch('submit_transition',{'edit':{'base':1}})
+            self.assertEqual(native.call_count,1)
+            self.assertEqual((workspace.call_count,checked.call_count,stage.lean_calls),(1,1,1))
+            self.assertEqual(recorder.state['tasks']['T001']['last_target_check'],last)
+            self.assertEqual(stage.proof_progress.metadata(),progress)
+            with patch.object(recorder,'cancelled',return_value=True), self.assertRaises(execution_state.Cancelled):
+                stage.dispatch('check_transition',{'proof':LIFT})
+            self.assertEqual(native.call_count,1)
+        self.assertFalse(blocked['accepted'])
+        self.assertFalse(blocked['stage_complete'])
+        self.assertEqual(blocked['feedback_kind'],'candidate_rejected')
+        self.assertEqual(blocked['prior_candidate'],1)
+        self.assertIn('1200',blocked['error'])
+        self.assertIn('Retained native timeout diagnostic.',blocked['error'])
+        self.assertIn('read_lean_draft',blocked['next_action'])
+        self.assertNotIn('exit_code',blocked)
+        self.assertNotIn('candidate',blocked)
+        self.assertNotIn('timed_out',blocked)
+        self.assertIsNone(stage.accepted)
+        self.assertEqual(list(stage.own_lean_drafts['proof']),[1])
+        self.assertEqual(list(proof.parent.iterdir()),[proof])
+        self.assertEqual(proof.read_bytes(),saved)
+        logs=[json.loads(line) for line in (stage.logs/'tools.jsonl').read_text().splitlines()]
+        self.assertEqual([row['tool'] for row in logs],['check_transition','submit_transition'])
+        self.assertEqual(logs[-1]['result'],blocked)
+        draft=stage.dispatch('read_lean_draft',dict(kind='proof',candidate=blocked['prior_candidate'],start=1,end=1))
+        self.assertEqual(draft['actual_check'],json.loads(saved)['check'])
+
+    def test_timeout_follows_rendered_proof_across_checks_edits_and_submissions(self):
+        stage=self.stage(timeout_policy={'status':'UNAVAILABLE'})
+        with patch.object(pilot_common,'_run_lean',side_effect=native_timeout) as native:
+            first=stage.dispatch('submit_transition',{'proof':LIFT})
+            self.assertEqual(first['repair_advice']['status'],'UNAVAILABLE')
+            for args in ({'proof':LIFT},{'edit':{'base':1}},{'proof':'\n  '+LIFT+'\n'}):
+                blocked=stage.dispatch('check_transition',args)
+                self.assertEqual(blocked['prior_candidate'],1)
+                self.assertNotIn('repair_advice',blocked)
+            self.assertEqual(native.call_count,1)
+            edit={'base':1,'old':'exact fun r => ','new':'intro r\nexact '}
+            revised=stage.dispatch('check_transition',{'edit':edit})
+            self.assertEqual(revised['candidate'],2)
+            self.assertNotEqual(first['lean_sha256'],revised['lean_sha256'])
+            self.assertEqual(stage.dispatch('check_transition',{'edit':{'base':2}})['prior_candidate'],2)
+            self.assertEqual(stage.dispatch('submit_transition',{'proof':LIFT})['prior_candidate'],1)
+            changed=stage.dispatch('submit_transition',{'proof':LIFT.replace(' r',' x')})
+            self.assertEqual(changed['candidate'],3)
+            self.assertEqual((native.call_count,stage.lean_calls),(3,3))
+        self.assertEqual(stage.api_calls,0)
+
+    def test_recheck_requires_changed_effective_limits_or_environment_for_same_source(self):
+        import lean_libraries
+        stage=self.stage()
+        def check():
+            return stage.dispatch('check_transition',{'proof':LIFT})
+        with patch.object(pilot_common,'_run_lean',side_effect=native_timeout) as native:
+            self.assertEqual(check()['timeout_seconds'],1200)
+            with patch.object(stage,'lean_timeout',return_value=2400):
+                self.assertEqual(check()['prior_candidate'],1)
+                with patch.object(runtime_config,'configured_timeout',return_value=1800):
+                    self.assertEqual(check()['timeout_seconds'],1800)
+                    self.assertEqual(check()['prior_candidate'],2)
+            with patch.object(runtime_config,'native_heartbeats',return_value=runtime_config.native_heartbeats()+1):
+                self.assertEqual(check()['candidate'],3)
+                self.assertEqual(check()['prior_candidate'],3)
+            with patch.object(lean_libraries,'identity',return_value=['changed-library']):
+                self.assertEqual(check()['candidate'],4)
+            self.assertEqual(check()['prior_candidate'],1)
+            self.assertEqual([c.kwargs['timeout'] for c in native.call_args_list],[1200,1800,1200,1200])
+
+    def test_other_failures_never_suppress_the_next_transition(self):
+        stage=self.stage()
+        limit=dict(wall_timeout(),timeout_seconds=1200)
+        cases=[dict(exit_code=1,stdout='type mismatch',stderr=''),heartbeat_timeout(),
+               dict(limit,exit_code=130,cancelled=True),
+               dict(limit,timeout_scope='stage',error_kind='STAGE_DEADLINE'),
+               dict(limit,timeout_scope='whole_case',error_kind='CASE_DEADLINE'),
+               dict(exit_code=124,stdout='',stderr='timeout'),limit]
+        with patch.object(pilot_common,'_run_lean',side_effect=cases) as native:
+            for number,case in enumerate(cases,1):
+                reply=stage.dispatch('check_transition',{'proof':LIFT})
+                self.assertEqual((reply['candidate'],reply['exit_code']),(number,case['exit_code']))
+            self.assertEqual(native.call_count,len(cases))
+
+    def test_transition_timeouts_stay_in_the_main_author_session(self):
+        with patch.object(pilot_common,'_run_lean',side_effect=native_timeout) as native:
+            for stage in (self.stage(),self.stage()):
+                self.assertEqual(stage.dispatch('check_transition',{'proof':LIFT})['candidate'],1)
+                self.assertEqual(stage.dispatch('check_transition',{'proof':LIFT})['prior_candidate'],1)
+            for stage in (self.stage(arm='direct'),self.stage(private_worker=True)):
+                for number in (1,2):
+                    self.assertEqual(stage.dispatch('check_transition',{'proof':LIFT})['candidate'],number)
+            for _ in range(2):
+                result=ir.check(self.cp,self.plan,{'T001':LIFT},only='T001')
+                self.assertEqual(result['error_kind'],'LEAN_TIMEOUT')
+            self.assertEqual(native.call_count,8)
+        stage=self.stage()
+        with patch.object(ir,'check_auxiliary',side_effect=[wall_timeout(),wall_timeout()]) as auxiliary:
+            for number in (1,2):
+                failed=stage.dispatch('check_auxiliary',{'statement':'True','proof':'trivial'})
+                self.assertEqual(failed['candidate'],number)
+            self.assertEqual(auxiliary.call_count,2)
+
     def test_wall_timeout_delivers_advice_and_repair_stays_in_same_worker(self):
-        stage=self.stage();proof='exact fun r => (enorm_eq_iff_norm_eq).2 (h_H001 r)'
+        stage=self.stage()
         with patch.object(ir,'check',return_value=wall_timeout()), \
                 patch.object(stage,'rpc',side_effect=AssertionError('No extra model call')):
-            failed=stage.dispatch('submit_transition',{'proof':proof})
+            failed=stage.dispatch('submit_transition',{'proof':LIFT})
         self.assertFalse(failed['accepted']);self.assertFalse(failed['stage_complete'])
         self.assertIsNone(stage.accepted)
         advice=failed['repair_advice']
@@ -64,9 +195,10 @@ class NativeTimeoutAdviceTests(unittest.TestCase):
         self.assertEqual(stage.api_calls,0)
         passed=dict(exit_code=0,stdout='',stderr='',status='LOCAL-PROOF-CHECKED')
         with patch.object(ir,'check',return_value=passed):
-            accepted=stage.dispatch('submit_transition',{'proof':proof})
+            accepted=stage.dispatch('submit_transition',{'proof':REVISED})
         self.assertTrue(accepted['stage_complete'])
-        self.assertEqual(stage.accepted,{'proof':proof})
+        self.assertEqual(stage.accepted,{'proof':REVISED})
+        self.assertEqual(stage.api_calls,0)
         self.assertNotIn('repair_advice',accepted)
 
     def test_auxiliary_heartbeat_failure_receives_same_local_advice(self):

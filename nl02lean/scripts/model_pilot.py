@@ -29,7 +29,7 @@ import proof_repair
 sys.path.insert(0, str(ir.ROOT/'nl0/scripts'))
 import native_carrier as carrier
 import graph_repair
-from runtime_config import model_profile
+import runtime_config
 from native_client import OUTPUT_POLICY, PROVIDER_WAIT_POLICY
 from pilot_common import sha256, load_lock as runtime_lock
 
@@ -57,6 +57,13 @@ def json_tool(name, description, field):
     return carrier.tool(name, description, {field:{'type':'string'}}, [field])
 
 
+class _RepeatedTransitionTimeout(ir.Invalid):
+    def __init__(self, candidate, check):
+        self.candidate = candidate
+        super().__init__(f'No new Lean check was run. Candidate {candidate} timed out with identical '
+                         'Lean input and limits.\n' + ir.compiler_feedback(check, 4000))
+
+
 class Stage(carrier.NativeCarrier):
     def __init__(self, logs, cpath, mode, timeout, plan=None, step=None, bank_enabled=False, budget=None, instruction_arm='yui', timeout_policy=None, private_worker=False, private_sources=None, strategy_banks=None, task_request=None, *, draft_revisions=True):
         from run_resources import check_cleanup_lock, register_workspace
@@ -78,18 +85,19 @@ class Stage(carrier.NativeCarrier):
         for n in ('input','output','tmp','home','state'):
             (self.work/n).mkdir(mode=0o700)
         self.mode, self.plan, self.step = mode, plan, step
-        self.model_selection = model_profile(mode)
+        self.model_selection = runtime_config.model_profile(mode)
         self.budget = budget
         self.private_sources=private_sources or {}
         if self.private_sources and not private_worker:raise ValueError('Private sources require a private proof worker')
-        self.timeout = __import__('runtime_config').time_limit(timeout)
+        self.timeout = runtime_config.time_limit(timeout)
         self.harness_version = HARNESS
         self.system = SYSTEM
         if instruction_arm not in {'yui','direct'}:
             raise ValueError('Unknown instruction arm')
         self.instruction_arm = instruction_arm
-        self.draft_revisions = (draft_revisions and mode == 'proof' and instruction_arm == 'yui'
-                                and not private_worker)
+        local_author = mode == 'proof' and instruction_arm == 'yui' and not private_worker
+        self.draft_revisions = draft_revisions and local_author
+        self.transition_timeouts = {} if local_author else None
         self.proof_progress=proof_repair.Progress() if mode=='proof' and instruction_arm=='yui' else None
         self.repair_request=None
         self.lean_writing_rules = None
@@ -253,6 +261,33 @@ class Stage(carrier.NativeCarrier):
         with lean_timeout_policy.stage_scope(self):
             return self.dispatch_tool(name, args)
 
+    def _check_transition(self, packaged, revisions):
+        """Compare only the rendered input that would require a new native check."""
+        timeout = self.lean_timeout()
+        options = {'locate_body': True} if revisions else {}
+        identity = None
+
+        def before_local_check(rendered_identity):
+            nonlocal identity
+            identity = rendered_identity
+            if not self.transition_timeouts:
+                return
+            import lean_timeout_policy
+            limit, _ = lean_timeout_policy.allowance(timeout)
+            recorder, task = execution.current()
+            if recorder:
+                recorder.check(task)
+                limit = recorder.remaining(limit)
+            prior = self.transition_timeouts.get((identity, runtime_config.native_heartbeats(), limit))
+            if prior is not None:
+                raise _RepeatedTransitionTimeout(prior, self.own_lean_drafts['proof'][prior]['check'])
+
+        if self.transition_timeouts is not None:
+            options['before_local_check'] = before_local_check
+        result = ir.check(self.cpath, self.plan, {self.step: packaged}, only=self.step,
+                          timeout=timeout, **options)
+        return result, identity
+
     def dispatch_tool(self, name, args):
         observed_args = args
         if name in ('search_mathlib','read_mathlib'):
@@ -325,15 +360,17 @@ class Stage(carrier.NativeCarrier):
                 observed_args = {'proof': value}
                 import local_helpers
                 packaged=local_helpers.package(self.cpath,self.plan,self.step,value,self.local_helpers)
+                result, identity = self._check_transition(packaged, revisions)
                 number=len(self.own_lean_drafts['proof'])+1
                 record={'proof':value,'statement':self.plan['steps'][next(i for i,s in enumerate(self.plan['steps']) if s['id']==self.step)]['statement'],
                         'proof_package':packaged}
                 self.own_lean_drafts['proof'][number]=record;record_path=self.logs/'lean-drafts'/f'proof-{number:04d}.json'
-                options = {'locate_body': True} if revisions else {}
-                result = ir.check(self.cpath,self.plan,{self.step:packaged},only=self.step,
-                                  timeout=self.lean_timeout(), **options)
                 self.lean_calls += 1
                 result['candidate']=number
+                if (identity is not None and result.get('timeout_seconds') is not None
+                        and strategy_bank.native_timeout_kind(result) == 'NATIVE_WALL_TIMEOUT'):
+                    beats = result.get('native_limits', {}).get('max_heartbeats') or runtime_config.native_heartbeats()
+                    self.transition_timeouts[identity, beats, result['timeout_seconds']] = number
                 if ir.native_succeeded(result) and name.startswith('submit'):
                     self.accepted = {'proof':packaged}
             elif name in {'dispatch_helpers','helper_status','collect_helper','wait_for_helpers'} and name in self.tool_names:
@@ -376,6 +413,9 @@ class Stage(carrier.NativeCarrier):
                     if advice is not None:result['repair_advice']=advice
         except (ir.Invalid, KeyError, ValueError, TypeError, IndexError) as e:
             result = {'accepted':False,'error':str(e),'feedback_kind':'candidate_rejected'}
+            if isinstance(e, _RepeatedTransitionTimeout):
+                result.update(stage_complete=False, prior_candidate=e.candidate,
+                    next_action='Use read_lean_draft to review the prior check. Revise the proof or its checked helpers before retrying.')
             self.last_diagnostic=str(e)[:14000]
         self.observe_proof_progress(name,observed_args,result)
         if record is not None:

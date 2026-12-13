@@ -409,19 +409,22 @@ def render(cpath, plan, proofs=None, only=None, types_only=False, *, body_locati
     return text + '\nend Translation\n'
 
 
-def check(cpath, plan, proofs=None, only=None, types_only=False, out=None, timeout=None, *, locate_body=False):
+def check(cpath, plan, proofs=None, only=None, types_only=False, out=None, timeout=None, *,
+          locate_body=False, before_local_check=None):
     body_locations = {} if locate_body and only and not types_only else None
     lean = render(cpath, plan, proofs, only, types_only, body_locations=body_locations)
     cache=None
     if only and not types_only:
         from execution_state import current
         recorder,task=current()
-        if recorder is not None and (recorder.root/'.yui-run.json').is_file():
-            recorder.check(task)
+        cacheable=recorder is not None and (recorder.root/'.yui-run.json').is_file()
+        if cacheable:recorder.check(task)
+        if cacheable or before_local_check is not None:
             import lean_libraries,lean_environment,pilot_common
             lock=load_lock()
             identity=hashlib.sha256(json.dumps([lean,lean_environment.identity(lock),lock['dependencies'],
                 lean_libraries.identity(),digest(__file__),digest(pilot_common.__file__)],sort_keys=True).encode()).hexdigest()
+        if cacheable:
             cache=recorder.root/'native-local-checks'/identity
             manifest=cache/'receipt.json'
             if manifest.is_file():
@@ -444,6 +447,8 @@ def check(cpath, plan, proofs=None, only=None, types_only=False, out=None, timeo
                     target=Path(out);target.mkdir(parents=True,exist_ok=False)
                     (target/'Check.lean').write_text(lean);write(target/'result.json',result)
                 return result
+        if before_local_check is not None:
+            before_local_check(identity)
     from native_workspace import temporary
     with temporary('nl0-ir-check-') as work:
         (work / 'input').mkdir()

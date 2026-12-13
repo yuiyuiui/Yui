@@ -18,12 +18,17 @@ class PackagingTests(unittest.TestCase):
         self.ppath = self.cpath.parent/'plan.json'
         ir.write(self.ppath, self.plan)
 
-    def test_body_repair_reuses_only_identical_case_owned_native_checks(self):
+    def owned_recorder(self):
         import concurrency,execution_state
         problem=self.temp/'problem.md';problem.write_text('Synthetic local repair cache test.')
         job=harness_support.direct_controller_job(problem,track='full',profiles=harness_support.PROFILES,output=self.temp/'owned')
         recorder=execution_state.Recorder(Path(job['root']),'synthetic',concurrency.resolve(1))
         self.addCleanup(recorder.close, 'CANCELLED')
+        return recorder
+
+    def test_body_repair_reuses_only_identical_case_owned_native_checks(self):
+        import execution_state
+        recorder=self.owned_recorder()
         with execution_state.activate(recorder,'T001'),patch.object(ir,'run_lean',wraps=ir.run_lean) as native:
             first=ir.check(self.cpath,self.plan,{'T001':LIFT},only='T001')
             repeat=ir.check(self.cpath,self.plan,{'T001':LIFT},only='T001')
@@ -36,6 +41,58 @@ class PackagingTests(unittest.TestCase):
             self.assertEqual(native.call_count,3)
             file=Path(repeat['reused_native']['path']);file.write_text('{}')
             with self.assertRaises(ValueError):ir.check(self.cpath,self.plan,{'T001':LIFT},only='T001')
+
+    def test_verified_local_success_precedes_the_author_timeout(self):
+        import execution_state, model_pilot, pilot_common
+        from test_native_timeout_advice import native_timeout
+        stage = model_pilot.Stage(self.temp/'author', self.cpath, 'proof', None, self.plan, 'T001')
+        self.addCleanup(stage.release_resources, 'USER_CANCELLED')
+        recorder = self.owned_recorder()
+        with execution_state.activate(recorder, 'T001'):
+            with patch.object(pilot_common, '_run_lean', side_effect=native_timeout):
+                first = stage.dispatch('check_transition', {'proof': LIFT})
+                blocked = stage.dispatch('submit_transition', {'edit': {'base': 1}})
+                self.assertEqual(blocked['prior_candidate'], first['candidate'])
+            with patch.object(ir, 'run_lean', wraps=ir.run_lean) as native:
+                independent = ir.check(self.cpath, self.plan, {'T001': LIFT}, only='T001')
+                self.assertTrue(ir.native_succeeded(independent), independent)
+                submitted = stage.dispatch('submit_transition', {'edit': {'base': 1}})
+                self.assertTrue(submitted['stage_complete'], submitted)
+                self.assertTrue(submitted['native_reused'])
+                self.assertEqual(submitted['candidate'], 2)
+                self.assertEqual(native.call_count, 1)
+
+    def test_timeout_recheck_follows_the_checked_helper_source(self):
+        import model_pilot, pilot_common
+        from test_native_timeout_advice import native_timeout, REVISED
+        stage = model_pilot.Stage(self.temp/'helpers', self.cpath, 'proof', None, self.plan, 'T001')
+        self.addCleanup(stage.release_resources, 'USER_CANCELLED')
+        statement = stage.bound_packet['target']
+        original = stage.dispatch('check_auxiliary', {'statement': statement, 'proof': LIFT})
+        self.assertTrue(original.get('auxiliary_valid'), original)
+        name = original['helper']['name']
+        body = 'exact ' + original['helper']['application']
+        retry = {'edit': {'base': 1}}
+        with patch.object(pilot_common, '_run_lean', side_effect=native_timeout) as native:
+            first = stage.dispatch('check_transition', {'proof': body})
+            self.assertEqual(first['error_kind'], 'LEAN_TIMEOUT')
+            self.assertEqual(native.call_count, 1)
+        failed = stage.dispatch('check_auxiliary', dict(statement=statement, replace=name, proof='exact True.intro'))
+        self.assertFalse(failed['accepted'])
+        with patch.object(ir, 'run_lean', side_effect=AssertionError('Unchanged helper source')):
+            self.assertEqual(stage.dispatch('submit_transition', retry)['prior_candidate'], 1)
+            stage.local_helpers[0]['check']['wall_seconds'] += 1
+            self.assertEqual(stage.dispatch('check_transition', retry)['prior_candidate'], 1)
+        fixed = stage.dispatch('check_auxiliary', dict(statement=statement, replace=name, proof=REVISED))
+        self.assertEqual(fixed['helper']['name'], name, fixed)
+        with patch.object(pilot_common, '_run_lean', wraps=pilot_common._run_lean) as native:
+            final = stage.dispatch('submit_transition', retry)
+            self.assertTrue(final['stage_complete'], final)
+            self.assertEqual(native.call_count, 1)
+        self.assertEqual(final['candidate'], 2)
+        self.assertNotEqual(final['lean_sha256'], first['lean_sha256'])
+        self.assertEqual(stage.accepted['proof']['body'], body)
+        self.assertEqual([h['proof'] for h in stage.accepted['proof']['helpers']], [REVISED])
 
     def test_retained_draft_edit_checks_the_whole_result_with_real_lean(self):
         import model_pilot
