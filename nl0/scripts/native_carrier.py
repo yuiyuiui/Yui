@@ -90,6 +90,13 @@ class NativeCarrier:
     def model(self):
         return self.model_selection['id'] if hasattr(self, 'model_selection') else MODEL
 
+    @property
+    def _yui_proof_author(self):
+        return getattr(self,'mode',None)=='proof' and getattr(self,'instruction_arm',None)=='yui'
+
+    @property
+    def _closing_proof(self):
+        return self._yui_proof_author and self.submission_closed
 
     def lean_timeout(self) -> float | None:
         recorder = getattr(self,'execution',None)
@@ -151,18 +158,36 @@ class NativeCarrier:
         append(self.logs / 'client.jsonl', msg)
         return self.rpc_id
 
-    def receive_until(self, predicate, deadline: float | None):
-        while deadline is None or time.monotonic() < deadline:
+    def receive_until(self, predicate, deadline: float | None, *, handoff=None):
+        while True:
+            if handoff is not None:self._check_proof_limits()
+            if deadline is not None and time.monotonic() >= deadline:
+                if handoff is None:break
+                if 'remaining' not in handoff:
+                    # One FIFO snapshot covers both the interrupt reply and the terminal.
+                    handoff['remaining'] = self.inbox.qsize()
+                    append(self.logs/'cancellation.jsonl', {'event':'submission_wait_expired',
+                        'turn_id':self.active_turn_id, 'queued':handoff['remaining']})
+                    self._verify_proof_submission()
+            draining = handoff is not None and 'remaining' in handoff
             self.check_runtime_state()
             execution=getattr(self,'execution',None)
             if execution and not getattr(self,'_stopping',False):execution.check(self.execution_task)
-            try: msg = self.inbox.get(timeout=1 if deadline is None else max(0, min(1, deadline - time.monotonic())))
+            try:
+                if draining:
+                    if not handoff['remaining']:break
+                    handoff['remaining'] -= 1
+                    msg = self.inbox.get_nowait()
+                else:
+                    msg = self.inbox.get(timeout=1 if deadline is None else max(0, min(1, deadline - time.monotonic())))
             except queue.Empty:
+                if draining:break
                 if self.proc.poll() is not None: raise RuntimeError('Codex 传输进程提前结束。')
                 continue
             self.check_runtime_state()
             if not __import__('native_client').observe(self,msg):continue
-            if msg.get('method') == 'turn/started':
+            # A queued notification cannot change the turn named by the interrupt.
+            if msg.get('method') == 'turn/started' and handoff is None:
                 self.active_turn_id = msg.get('params', {}).get('turn', {}).get('id')
             if self.pending_turn_start_id is not None and msg.get('id') == self.pending_turn_start_id:
                 self.pending_turn_start_id = None
@@ -221,7 +246,9 @@ class NativeCarrier:
                     self.submission_closed=True
                     self.submission_completion={'at_utc':now(),'elapsed_seconds':time.monotonic()-self.started,
                         'tool':params['tool'],'call_id':params['callId'],
-                        'scope':'Accepted stage artifact only; later mathematical gates remain required.'}
+                        'scope':('Qualified repair request only. No proof acceptance.'
+                                 if getattr(self,'repair_request',None) else
+                                 'Accepted stage artifact only; later mathematical gates remain required.')}
                     append(self.logs/'controller.jsonl',{'event':'stage_submission_completed',**self.submission_completion})
                     if not hasattr(self,'handoff_results'):self.handoff_results={}
                     self.handoff_results[call_id]={'call_id':call_id,'turn_id':self.active_turn_id,
@@ -259,6 +286,9 @@ class NativeCarrier:
                 response = {'id': msg['id'], 'error': {'code': -32601, 'message': 'Not allowed by pilot harness'}}
                 self.proc.stdin.write(json.dumps(response) + '\n'); self.proc.stdin.flush()
             if predicate(msg): return msg
+        if self._yui_proof_author and (handoff is not None or not getattr(self,'_stopping',False)):
+            self._check_proof_limits()
+            raise NativeEventTimeout('Native event wait expired without the requested event')
         execution=getattr(self,'execution',None)
         if execution and not getattr(self,'_stopping',False):execution.check(self.execution_task)
         raise NativeEventTimeout('本轮达到预先设置的时间限制。')
@@ -339,7 +369,8 @@ class NativeCarrier:
                     msg=json.loads(line)
                     if not isinstance(msg,dict):raise ValueError('Native JSON RPC event must be an object')
                     append(self.logs/'events.jsonl',msg);self.inbox.put(msg)
-                if not getattr(self,'_resources_released',False):raise EOFError('Native Codex stdout closed unexpectedly')
+                if not getattr(self,'_resources_released',False) and not getattr(self,'_closing_carrier',False):
+                    raise EOFError('Native Codex stdout closed unexpectedly')
             except Exception as error:
                 self.carrier_reader_fault={'code':'harness_bug','layer':'carrier_stdout',
                     'message':str(error),'exception_type':type(error).__name__}
@@ -501,8 +532,11 @@ class NativeCarrier:
         append(record, {'event': 'interrupt_requested','reason':reason,
             'thread_id': self.thread_id, 'turn_id': self.active_turn_id,
             'request_number': self.api_calls})
+        handoff = ({} if pending and self._closing_proof
+                   and reason in {'ACCEPTED_ARTIFACT','QUALIFIED_PROOF_DEFECT'} else None)
         if pending:
-            reply=self.receive_until(lambda m:m.get('id')==pending,time.monotonic()+15)
+            reply=self.receive_until(lambda m:'method' not in m and m.get('id')==pending,
+                                     time.monotonic()+15, handoff=handoff)
             self.handoff_interrupt=None
             error=reply.get('error')
             if error and not (error.get('code')==-32600 and 'no active turn to interrupt' in error.get('message','').lower()):
@@ -519,7 +553,8 @@ class NativeCarrier:
                 == self.active_turn_id):
             self.receive_until(lambda m: m.get('method') == 'turn/completed'
                 and m.get('params', {}).get('turn', {}).get('id') == self.active_turn_id,
-                time.monotonic() + 15)
+                time.monotonic() + 15, handoff=handoff)
+        if handoff is not None:self._check_proof_limits()
         append(record, {'event': 'interrupt_completed','reason':reason,
             'thread_id': self.thread_id, 'turn_id': self.active_turn_id,
             'status': self.last_turn_event.get('params', {}).get('turn', {}).get('status')})

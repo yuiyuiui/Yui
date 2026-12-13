@@ -1,11 +1,16 @@
 """Offline progress/escalation controls; no provider or scientific proof runs."""
 import harness_support
 import copy
+import io
 import json
 from pathlib import Path
 import shutil
+import signal
+import subprocess
+import sys
 import tempfile
 import threading
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -14,6 +19,7 @@ import execution_state
 import full_workflow as full
 import ir
 import model_pilot
+import native_client
 import proof_diagnosis
 import proof_repair
 import scheduler
@@ -30,9 +36,9 @@ class ProofRepairTests(unittest.TestCase):
         for stage in self.stages:shutil.rmtree(stage.work,ignore_errors=True)
         self.temp.cleanup()
 
-    def stage(self,*,arm='yui'):
+    def stage(self,*,arm='yui',private=False):
         stage=model_pilot.Stage(self.root/f'worker-{len(self.stages)}',self.cpath,'proof',None,
-            self.plan,'T001',instruction_arm=arm)
+            self.plan,'T001',instruction_arm=arm,private_worker=private)
         stage.budget=concurrency.Budget(concurrency.resolve(1),role='proof')
         # Synthetic qualified diagnosis for handoff-path controls only.
         stage.diagnose_obstruction=lambda author,report,out: {
@@ -329,6 +335,246 @@ class ProofRepairTests(unittest.TestCase):
         self.assertEqual(result['status'],'REPAIR_REQUESTED');self.assertIsNone(value)
         self.assertEqual(result['task_outcome'],'PROOF_DIAGNOSIS_REQUIRED')
         self.assertFalse(result['temporary_workspace_removed']);self.assertTrue(stage.work.exists());self.assertFalse((stage.logs/'accepted.json').exists())
+
+    def handoff(self,stage,events,*,repair=False,change=None,native=False,qualified=True):
+        """Run the actual submission, interrupt and outcome code against an offline FIFO."""
+        stage.thread_id='worker'
+        stage.rpc=Mock(return_value={'turn':{'id':'active'}})
+        stage.pause_error=Mock()
+        if stage.proc is None:
+            stage.proc=SimpleNamespace(poll=lambda:None,stdin=io.StringIO(),stdout=io.StringIO())
+            stage.process_owner={'synthetic':True}
+        stage.diagnose_obstruction=lambda *a:{'route':'SOURCE_REVIEW_REQUIRED',
+            'execution':{'submitted_record_qualified':qualified}}
+        def call(name,arguments,key):
+            return {'id':19,'method':'item/tool/call','params':{'tool':name,'arguments':arguments,
+                'threadId':'worker','turnId':'active','callId':key}}
+        submit=call('report_proof_obstruction',self.report(),'submit') if repair else call(
+            'submit_transition',{'proof':LIFT},'submit')
+        stage.inbox.put(submit)
+        for event in events:
+            if event=='ack':row={'id':1,'result':{}}
+            elif event=='race':row={'id':1,'error':{'code':-32600,'message':'no active turn to interrupt'}}
+            elif event=='bad':row={'id':1,'error':{'code':-32600,'message':'invalid thread'}}
+            elif event=='late':row=call('check_transition',{'proof':LIFT},'late')
+            elif event=='foreign':row={'method':'turn/started','params':{'threadId':'worker','turn':{'id':'other'}}}
+            elif event=='tick':row={'method':'tick'}
+            else:row={'method':'turn/completed','params':{'threadId':'worker',
+                'turn':{'id':'other' if event=='other' else 'active','status':event}}}
+            if event=='failed':
+                row['params']['turn']['error']={'codexErrorInfo':'other',
+                    'message':'stream disconnected before completion: Transport error: network error: error decoding response body'}
+            stage.inbox.put(row)
+        clock=[time.monotonic()]
+        observe=native_client.observe
+        def advance(owner,msg):
+            if msg.get('method')=='tick':
+                clock[0]+=16
+                if change:change(stage)
+            return observe(owner,msg)
+        def stop(proc,owner):
+            if owner.get('synthetic'):return True
+            return terminate(proc,owner)
+        terminate=execution_state.terminate_owned
+        check={'status':'LOCAL-PROOF-CHECKED','exit_code':0,'stdout':'','stderr':'','scope':stage.step,
+               'contract_sha256':ir.digest(stage.cpath),'lean_sha256':'a'*64}
+        with patch.object(model_pilot.carrier,'time',SimpleNamespace(monotonic=lambda:clock[0])), \
+             patch.object(native_client,'observe',side_effect=advance), \
+             patch.object(execution_state,'terminate_owned',side_effect=stop), \
+             patch.object(ir,'check',**({'wraps':ir.check} if native else {'return_value':check})) as lean:
+            result=stage._execute()
+            self.assertEqual(lean.call_count,0 if repair else 1)
+            stage.rpc.assert_called_once()
+            return result
+
+    def test_submitted_proof_and_repair_drain_both_event_orders(self):
+        for private in (False,True):
+            for repair in (False,True):
+                for events in (['ack','interrupted'],['tick','late','completed','race'],['ack','tick','interrupted']):
+                    with self.subTest(private=private,repair=repair,events=events):
+                        stage=self.stage(private=private)
+                        result,value=self.handoff(stage,events,repair=repair)
+                        self.assertEqual(result['status'],'REPAIR_REQUESTED' if repair else 'ACCEPTED',result)
+                        self.assertEqual(result['stop_reason'],'PROOF_REPAIR_ESCALATION' if repair else 'ACCEPTED_ARTIFACT')
+                        if repair:
+                            self.assertIsNone(value)
+                            self.assertFalse(result['repair_request']['acceptance'])
+                            self.assertIn('No proof acceptance',result['submission_completion']['scope'])
+                        else:self.assertEqual(value,ir.load(stage.logs/'accepted.json'))
+                        self.assertTrue(stage.handoff_results['submit']['confirmed'])
+                        self.assertFalse(stage.proc.stdin.closed)
+                        stage.pause_error.assert_not_called()
+                        self.assertFalse((stage.logs/'deadline.jsonl').exists())
+                        log=(stage.logs/'cancellation.jsonl').read_text()
+                        self.assertEqual(log.count('submission_wait_expired'),int('tick' in events))
+                        if 'late' in events:self.assertIn('LATE_TOOL_NOT_EXECUTED',(stage.logs/'model-output-events.jsonl').read_text())
+
+    def test_native_private_submission_survives_a_backlogged_interrupt(self):
+        stage=self.stage(private=True)
+        result,value=self.handoff(stage,['tick','ack','interrupted'],native=True)
+        self.assertEqual(result['status'],'ACCEPTED',result)
+        saved=ir.load(stage.logs/'lean-drafts/proof-0001.json')
+        self.assertTrue(ir.native_succeeded(saved['check']))
+        self.assertEqual(saved['proof_package'],value['proof'])
+
+    def test_queued_disconnect_keeps_the_request_and_transport_fault_separate(self):
+        import execution_health
+        stage=self.stage()
+        ir.write(stage.logs/'native-client.json',{})
+        exposure={'status':'NATIVE-CODEX-CONTEXT-CHECK-PASSED','configured_model':stage.model,'errors':[]}
+        with patch.object(native_client,'audit',return_value=exposure):
+            result,value=self.handoff(stage,['tick','failed','race'],repair=True)
+        self.assertEqual(result['status'],'REPAIR_REQUESTED')
+        self.assertIsNone(value)
+        self.assertFalse(result['repair_request']['acceptance'])
+        self.assertEqual(result['execution_health'],'FAULT')
+        self.assertFalse(result['measurement_valid'])
+        self.assertEqual(result['transport_health']['faults'][0]['details']['code'],'response_stream_disconnected')
+        self.assertFalse(execution_health.record_qualification(result)['submitted_record_qualified'])
+
+    def test_damaged_submission_cannot_authorize_a_drain(self):
+        for name,repair in [('request-lifecycle.jsonl',False),('lean-drafts/proof-0001.json',False),
+                            ('proof-repair-request.json',True),('turn',False),('diagnosis',True)]:
+            with self.subTest(name=name):
+                stage=self.stage()
+                def damage(s):
+                    if name=='turn':s.handoff_results['submit']['turn_id']='foreign'
+                    elif name=='diagnosis':s.handoff_results['submit']['tool_result']['diagnosis'].clear()
+                    else:(s.logs/name).write_text('{}\n')
+                result,value=self.handoff(stage,['tick','ack','completed'],repair=repair,change=damage)
+                self.assertEqual(result['status'],'UNFINISHED')
+                self.assertTrue(result['execution_fault'])
+                self.assertIsNone(value)
+                self.assertFalse(stage.handoff_results['submit']['confirmed'])
+                self.assertFalse((stage.logs/'accepted.json').exists())
+        stage=self.stage()
+        result,value=self.handoff(stage,['tick','ack','completed'],repair=True,qualified=False)
+        self.assertEqual(result['status'],'UNFINISHED')
+        self.assertIn('Unverified proof repair',result['execution_fault'])
+        self.assertNotIn('repair_request',result)
+
+    def test_direct_arm_has_no_proof_drain(self):
+        stage=self.stage(arm='direct')
+        stage.submission_closed=True
+        stage.thread_id='worker'
+        stage.active_turn_id='active'
+        stage.handoff_interrupt=1
+        stage.inbox.put({'id':1,'result':{}})
+        with patch.object(model_pilot.carrier,'time',SimpleNamespace(monotonic=iter([0,16]).__next__)):
+            with self.assertRaises(model_pilot.carrier.NativeEventTimeout):
+                stage.interrupt_active_turn(reason='ACCEPTED_ARTIFACT')
+        self.assertEqual(stage.inbox.qsize(),1)
+        self.assertNotIn('submission_wait_expired',(stage.logs/'cancellation.jsonl').read_text())
+
+    def test_unconfirmed_handoff_never_reopens_the_queue_or_reuses_the_role(self):
+        for events in (['tick','race','other'],['ack','tick'],['tick','bad','completed'],['tick','ack'],
+                       ['tick','ack','foreign','other']):
+            with self.subTest(events=events):
+                stage=self.stage()
+                original=stage.inbox.get_nowait
+                def consume():
+                    row=original()
+                    stage.inbox.put({'method':'turn/completed','params':{'turn':{'id':'active','status':'completed'}}})
+                    return row
+                with patch.object(stage.inbox,'get_nowait',side_effect=consume):
+                    result,value=self.handoff(stage,events)
+                self.assertEqual(result['status'],'UNFINISHED')
+                self.assertEqual(result['execution_health'],'FAULT')
+                self.assertNotEqual(result.get('stop_reason'),'DEADLINE')
+                self.assertIsNone(value)
+                self.assertFalse(stage.submission_closed)
+                self.assertFalse(stage.handoff_results['submit']['confirmed'])
+                self.assertTrue(result['carrier_exit_verified'])
+                self.assertTrue((stage.logs/'lean-drafts/proof-0001.json').exists())
+                self.assertFalse((stage.logs/'accepted.json').exists())
+                self.assertEqual((stage.logs/'client.jsonl').read_text().count('turn/interrupt'),1)
+
+    def test_unsubmitted_native_wait_is_an_execution_fault(self):
+        stage=self.stage()
+        stage.start_process=Mock()
+        stage.rpc=Mock(return_value={'thread':{'id':'offline-thread'}})
+        stage.pause_error=Mock()
+        def check_only(user):
+            with patch.object(ir,'check',return_value={'exit_code':0,'stdout':''}):
+                self.assertTrue(stage.dispatch('check_transition',{'proof':LIFT})['accepted'])
+            raise model_pilot.carrier.NativeEventTimeout('Missing event after provisional check')
+        stage.solve_turns=check_only
+        result,value=stage._execute()
+        self.assertEqual((result['status'],result['stop_reason']),('UNFINISHED','NATIVE_EVENT_TIMEOUT'))
+        self.assertEqual(result['execution_health'],'FAULT')
+        self.assertIsNone(value)
+        self.assertFalse((stage.logs/'accepted.json').exists())
+
+    def test_submitted_proof_preserves_cancel_case_and_stage_deadlines(self):
+        for reason in ('EXTERNAL_CANCEL','CASE_DEADLINE','DEADLINE'):
+            with self.subTest(reason=reason):
+                stage=self.stage(private=True)
+                stage.execution_task='private'
+                stage.parent_execution_task='parent'
+                recorder=stage.execution=Mock(state={})
+                recorder.remaining.side_effect=lambda n:n
+                recorder.cancelled.return_value=False
+                def expire(s):
+                    s.started=time.monotonic()-2
+                    s.timeout=1
+                    if reason!='DEADLINE':
+                        recorder.check.side_effect=execution_state.CaseDeadlineExceeded('Case deadline')
+                    if reason=='EXTERNAL_CANCEL':
+                        recorder.cancelled.side_effect=lambda key:key=='parent'
+                if reason=='CASE_DEADLINE':
+                    with self.assertRaises(execution_state.CaseDeadlineExceeded):
+                        self.handoff(stage,['tick','ack','completed'],change=expire)
+                    result=ir.load(stage.logs/'result.json')
+                else:
+                    result,value=self.handoff(stage,['tick','ack','completed'],change=expire)
+                    self.assertIsNone(value)
+                self.assertEqual(result['stop_reason'],reason)
+                self.assertEqual(result['status'],'CANCELLED' if reason=='EXTERNAL_CANCEL' else 'UNFINISHED')
+                self.assertFalse((stage.logs/'accepted.json').exists())
+                self.assertFalse(stage.handoff_results['submit']['confirmed'])
+                recorder.stop_process.assert_called_once()
+
+    def test_missing_terminal_reaps_resistant_carrier_and_reader(self):
+        stage=self.stage()
+        program=('import signal,time;signal.signal(signal.SIGTERM,signal.SIG_IGN);'
+                 'print("ready",flush=True);time.sleep(60)')
+        with subprocess.Popen([sys.executable,'-B','-c',program],stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE,text=True,start_new_session=True) as proc:
+            try:
+                self.assertEqual(proc.stdout.readline(),'ready\n')
+                stage.proc=proc
+                stage.process_owner=execution_state.capture_process(proc,private_group=True)
+                stage.reader_thread=threading.Thread(target=proc.stdout.read)
+                stage.reader_thread.start()
+                result,value=self.handoff(stage,['ack','tick'])
+                self.assertIsNone(value)
+                self.assertTrue(result['carrier_exit_verified'])
+                self.assertEqual(proc.poll(),-signal.SIGKILL)
+                self.assertFalse(stage.reader_thread.is_alive())
+                self.assertTrue(stage.work.is_dir())
+            finally:
+                if proc.poll() is None:proc.kill()
+
+    def test_unconfirmed_exit_blocks_role_reuse(self):
+        for failure in ('ownership','reader'):
+            with self.subTest(failure=failure):
+                stage=self.stage()
+                recorder=stage.execution=Mock(state={})
+                stage.execution_task='node'
+                recorder.remaining.side_effect=lambda n:n
+                recorder.stop_process.return_value=failure!='ownership'
+                stage.reader_thread=Mock()
+                stage.reader_thread.is_alive.return_value=True
+                result,value=self.handoff(stage,['ack','tick'],repair=True)
+                self.assertFalse(result['carrier_exit_verified'])
+                self.assertIn('cleanup unconfirmed' if failure=='ownership' else 'reader did not exit',
+                              result['execution_fault'])
+                self.assertEqual(result['execution_health'],'FAULT')
+                self.assertFalse(stage.submission_closed)
+                with self.assertRaisesRegex(RuntimeError,'Cannot reuse'):stage.check_runtime_state()
+                self.assertNotIn('repair_request',result)
+                self.assertTrue((stage.logs/'proof-repair-request.json').exists())
+                self.assertIsNone(value)
 
     def repair_origin(self,stage,status):
         import run_graph

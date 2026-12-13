@@ -37,6 +37,7 @@ from pilot_common import before_lean_launch, sha256, load_lock as runtime_lock
 REMOTE_RETRY_POLICY = carrier.REMOTE_RETRY_POLICY
 REPORTED_OBSTACLES = {'SUBSTANTIVE_GAP','SUSPECTED_GAP','SOURCE_UNAVAILABLE','MISSING_SOURCE_STATEMENT',
                       'INPUT_CONFLICT','BASIS_REVISION_REQUIRED',graph_repair.STATUS}
+REPAIR_ROUTES = {'BASIS_REVISION_REQUIRED','SOURCE_REVIEW_REQUIRED','INTERNAL_INTERFACE_REPAIR','INTERFACE_REPAIR_REQUIRED'}
 
 
 def load_lock():
@@ -510,7 +511,7 @@ class Stage(carrier.NativeCarrier):
             self.diagnosis_cache[key]=diagnosis
         ir.write(out/'diagnosis.json',diagnosis)
         route=diagnosis['route']
-        handoff=route in {'BASIS_REVISION_REQUIRED','SOURCE_REVIEW_REQUIRED','INTERNAL_INTERFACE_REPAIR','INTERFACE_REPAIR_REQUIRED'}
+        handoff=route in REPAIR_ROUTES
         if handoff:
             self.repair_request={**report,'diagnosis':diagnosis}
             ir.write(self.logs/'proof-repair-request.json',self.repair_request)
@@ -536,6 +537,8 @@ class Stage(carrier.NativeCarrier):
         return False
 
     def check_runtime_state(self):
+        if getattr(self,'_closing_carrier',False):
+            raise RuntimeError('Cannot reuse a carrier after shutdown was requested')
         super().check_runtime_state()
         if not getattr(self,'_stopping',False) and not getattr(self,'submission_closed',False):
             recorder=getattr(self,'execution',None)
@@ -543,6 +546,60 @@ class Stage(carrier.NativeCarrier):
                 recorder.check(self.execution_task)
                 parent=getattr(self,'parent_execution_task',None)
                 if parent:recorder.check(parent)
+
+    def _check_proof_limits(self):
+        """A submission interrupt still belongs to the author and its parent task."""
+        recorder=getattr(self,'execution',None)
+        if recorder:
+            parent=getattr(self,'parent_execution_task',None)
+            if parent and recorder.cancelled(parent):
+                raise execution.Cancelled('Parent task cancelled')
+            recorder.check(self.execution_task)
+        lean_timeout_policy.stage_remaining()
+        if self.timeout is not None and self.started is not None and time.monotonic() >= self.started+self.timeout:
+            raise TimeoutError('Proof stage deadline elapsed')
+
+    def _verify_proof_submission(self):
+        """Only a durable tool result for this turn can use the queued-event allowance."""
+        from compiler_feedback import compact_result
+        saved=self.submission_completion
+        call=saved['call_id']
+        handoff=self.handoff_results[call]
+        reply=handoff['tool_result']
+        row=self.recovery_calls[call]
+        recovery=carrier.native_recovery
+        ir.need(handoff['call_id']==row['call_id']==call and handoff['turn_id']==row['turn_id']==self.active_turn_id
+                and row['state']=='RETURNED' and row['tool']==saved['tool']
+                and row['result_sha256']==recovery.digest(recovery.text(reply))
+                and any(r.get('event')=='TOOL_RESULT_SAVED' and all(r.get(k)==row[k] for k in
+                        ('call_id','tool','arguments_sha256','result_sha256'))
+                        for r in recovery.records(self.logs/'request-lifecycle.jsonl')),
+                'Unbound proof submission')
+        if saved['tool']=='submit_transition':
+            number=reply['candidate']
+            path=self.logs/'lean-drafts'/f'proof-{number:04d}.json'
+            draft=ir.load(path)
+            check=draft['check']
+            ir.need(not path.is_symlink() and draft==self.own_lean_drafts['proof'][number]
+                    and self.accepted=={'proof':draft['proof_package']} and self.repair_request is None
+                    and check['scope']==self.step and check['contract_sha256']==ir.digest(self.cpath)
+                    and ir.native_succeeded(check) and check['status']=='LOCAL-PROOF-CHECKED'
+                    and check['accepted'] is True and check['stage_complete'] is True
+                    and compact_result(check)==reply, 'Unverified proof submission')
+        else:
+            path=self.logs/'proof-repair-request.json'
+            request=self.repair_request
+            diagnosis=reply['diagnosis']
+            ir.need(saved['tool']=='report_proof_obstruction' and self.accepted is None
+                    and not path.is_symlink() and ir.load(path)==request and request['step']==self.step
+                    and request['acceptance'] is False and reply['repair_requested'] is True
+                    and reply['accepted'] is False and reply['stage_complete'] is False
+                    and request['diagnosis']==diagnosis and diagnosis['route'] in REPAIR_ROUTES
+                    and diagnosis['execution']['submitted_record_qualified'] is True
+                    and request['contract_sha256']==ir.digest(self.cpath)
+                    and request['plan_sha256']==proof_repair.digest(self.plan)
+                    and request['packet_sha256']==proof_repair.digest(self.bound_packet),
+                    'Unverified proof repair request')
 
     def timeout_policy_metadata(self):
         snapshot=getattr(self,'native_timeout_snapshot',None)
@@ -655,6 +712,37 @@ class Stage(carrier.NativeCarrier):
         if self.execution:self.execution.task(self.execution_task,state='CANCELLED',finished_at_utc=execution.now())
         return result,None
 
+    def _stop_carrier(self):
+        """Reap the owned process group without releasing the saved workspace."""
+        if self.proc is None or getattr(self,'_carrier_stopped',False):return
+        self._closing_carrier=True
+        if getattr(self,'execution',None):
+            stopped=self.execution.stop_process(self.proc)
+        else:
+            owner=getattr(self,'process_owner',None) or execution.capture_process(self.proc,private_group=True)
+            stopped=execution.terminate_owned(self.proc,owner)
+        if not stopped:raise RuntimeError('Model process group cleanup unconfirmed')
+        reader=getattr(self,'reader_thread',None)
+        if reader:
+            reader.join(timeout=1)
+            if reader.is_alive():raise RuntimeError('Model carrier reader did not exit')
+        for stream in (self.proc.stdin,self.proc.stdout):
+            if stream:stream.close()
+        self._carrier_stopped=True
+
+    def _stop_unconfirmed_handoff(self,result):
+        """Keep the submitted draft or request on disk, but never publish or reuse this turn."""
+        self.submission_closed=False
+        try:
+            self._stop_carrier()
+            result['carrier_exit_verified']=getattr(self,'_carrier_stopped',False)
+        except Exception as error:
+            result['carrier_exit_verified']=False
+            result['execution_fault']=' | '.join(filter(None,[result.get('execution_fault'),str(error)]))
+        carrier.append(self.logs/'cancellation.jsonl',{'event':'unconfirmed_handoff',
+            'turn_id':self.active_turn_id,'reason':result.get('stop_reason'),
+            'fault':result.get('execution_fault'),'carrier_exit_verified':result['carrier_exit_verified']})
+
     def release_resources(self, authorization):
         from run_resources import RELEASE_AUTHORIZATIONS
         if authorization not in RELEASE_AUTHORIZATIONS:
@@ -669,21 +757,9 @@ class Stage(carrier.NativeCarrier):
         if authorization=='AUDIT_A_FINALIZED' and not self.mode.startswith(('nl0-','audit-a')):
             raise ValueError('Audit A cannot authorize release of translation/proof resources before Audit B')
         if getattr(self,'_resources_released',False):return
-        result={}
-        if self.proc:
-            if getattr(self,'execution',None):
-                if not self.execution.stop_process(self.proc):result['execution_fault']='Model process cleanup unconfirmed'
-            else:
-                owner=getattr(self,'process_owner',None) or execution.capture_process(self.proc,private_group=True)
-                if not execution.terminate_owned(self.proc,owner):result['execution_fault']='Model process group cleanup unconfirmed'
-            if result.get('execution_fault'):raise RuntimeError(result['execution_fault'])
-            reader=getattr(self,'reader_thread',None)
-            if reader:reader.join(timeout=1)
-            for stream in (self.proc.stdin,self.proc.stdout):
-                if stream:stream.close()
+        self._stop_carrier()
         for name in ('auth.json','models_cache.json'):
             (self.work/'state'/name).unlink(missing_ok=True)
-        if result.get('execution_fault'):raise RuntimeError(result['execution_fault'])
         retained=getattr(self,'workspace_retention',None)
         if self.work.exists():shutil.rmtree(self.work)
         if retained and (self.logs/'result.json').is_file():
@@ -773,31 +849,36 @@ class Stage(carrier.NativeCarrier):
         except execution.Cancelled as e:
             result.update(status='CANCELLED',task_outcome='EXTERNAL_CANCELLED',stop_reason='EXTERNAL_CANCEL',error=str(e))
             result.update(execution.gap_stop_outcome(self.execution))
-            try:self.interrupt_active_turn(reason=result['stop_reason'])
-            except Exception as error:result['interrupt_error']=str(error)
+            if not self._closing_proof:
+                try:self.interrupt_active_turn(reason=result['stop_reason'])
+                except Exception as error:result['interrupt_error']=str(error)
         except execution.CaseDeadlineExceeded as e:
             case_deadline=e;self.budget_exhausted=True
             result.update(status='UNFINISHED',stop_reason='CASE_DEADLINE',error=str(e))
-            if self.pending_turn_start_id is not None or self.active_turn_id:
+            if (self.pending_turn_start_id is not None or self.active_turn_id) and not self._closing_proof:
                 try:
                     self.interrupt_active_turn(reason='CASE_DEADLINE')
                     result['deadline_interrupt_completed']=True
                 except Exception as error:
                     result['execution_fault']='Whole-case interruption unconfirmed: '+str(error)
         except TimeoutError as e:
-            result.update({'status':'UNFINISHED','stop_reason':'DEADLINE','error':str(e)})
-            try:
-                self.interrupt_active_turn()
-                result['deadline_interrupt_completed'] = True
-            except Exception as stop_error:
-                result['interrupt_error'] = str(stop_error)
+            if self._yui_proof_author and isinstance(e,carrier.NativeEventTimeout):
+                result.update(status='UNFINISHED',stop_reason='NATIVE_EVENT_TIMEOUT',
+                              execution_fault='NativeEventTimeout: '+str(e))
+            else:
+                result.update({'status':'UNFINISHED','stop_reason':'DEADLINE','error':str(e)})
+                if not self._closing_proof:
+                    try:
+                        self.interrupt_active_turn()
+                        result['deadline_interrupt_completed'] = True
+                    except Exception as stop_error:
+                        result['interrupt_error'] = str(stop_error)
         except KeyboardInterrupt:
             result.update({'status':'CANCELLED','stop_reason':'EXTERNAL_CANCEL',
                            'task_outcome':'EXTERNAL_CANCELLED'})
-            try:
-                self.interrupt_active_turn()
-            except Exception as stop_error:
-                result['interrupt_error'] = str(stop_error)
+            if not self._closing_proof:
+                try:self.interrupt_active_turn()
+                except Exception as stop_error:result['interrupt_error'] = str(stop_error)
         except Exception as e:
             result.update({'status':'UNFINISHED','execution_fault':type(e).__name__+': '+str(e)})
             if getattr(e,'fault_code',None) in {'NATIVE_CLEANUP_UNCONFIRMED','PROCESS_IDENTITY_UNCONFIRMED'}:
@@ -808,6 +889,9 @@ class Stage(carrier.NativeCarrier):
                 result.update(stop_reason='LOCAL_TOOL_EXECUTION_FAULT',
                               tool_execution_fault=self.tool_execution_fault)
         finally:
+            if self._yui_proof_author and result.get('status') in {'UNFINISHED','CANCELLED'}:
+                self.accepted=None
+                if self.submission_closed:self._stop_unconfirmed_handoff(result)
             if case_deadline is None and result.get('status') not in {'ACCEPTED','BLOCKED','REPAIR_REQUESTED','REPAIR_WAIT','CANCELLED'}:
                 from fault_control import outcome_error
                 error=outcome_error(result)
@@ -819,7 +903,7 @@ class Stage(carrier.NativeCarrier):
                 result['local_protocol_fault']=self.local_protocol_fault
             if getattr(self,'submission_completion',None):
                 result['submission_completion']=self.submission_completion
-                if case_deadline is None:result['stop_reason']=('REPORTED_OBSTACLE' if self.accepted and self.accepted.get('status') in REPORTED_OBSTACLES else
+                if result['status'] in {'ACCEPTED','BLOCKED'}:result['stop_reason']=('REPORTED_OBSTACLE' if self.accepted and self.accepted.get('status') in REPORTED_OBSTACLES else
                     'LOCATED_REVIEW_BLOCKER' if self.accepted and self.accepted.get('status')=='REVIEW_BLOCKED_INCOMPLETE' else 'ACCEPTED_ARTIFACT')
             if getattr(self,'post_acceptance_closing_error',None):
                 result['execution_fault']='Post-acceptance closing: '+self.post_acceptance_closing_error
