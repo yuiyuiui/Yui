@@ -21,7 +21,9 @@ transitions even when the network and model service are unavailable.
 
 Explicit quota/auth/rejection evidence takes priority over a generic capacity
 code. A mathematical nonpass is ordinary located repair, never a remote retry.
-The native Lean 360-second limit remains a separate candidate-check policy.
+Native Lean checks have [separate wall limits](../../nl02lean/references/execution-protocol.md#lean-check-limits).
+Ordinary checks default to twenty minutes and whole-file checks to thirty.
+A compiler timeout preserves the diagnostic and does not trigger service retries.
 
 ## OS process queries and live native recovery
 

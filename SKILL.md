@@ -95,13 +95,14 @@ replaces independent source/interface review or final dependency discharge.
 For substantial imported code, use the executable [local-first check and port
 workflow](nl0/references/imported-lean.md) before rewriting it.
 Only current-format jobs with their own runtime snapshots are supported.
-The default single-file and public-library module check allows twenty minutes.
-Partial interface probes keep a one-minute cap. Complete-file assembly,
-Audit B inspection and final b2lean closure use the separate whole-file setting.
-A wall timeout returns the original compiler output and limit to the same author.
-The author can retry after reviewing that diagnostic. Case and stage deadlines
-continue to apply, and partial output cannot accept a timed-out check. Failed
-wall or heartbeat checks can include the locally stored ST020 repair advice.
+Default Lean limits are twenty minutes for ordinary checks and thirty for
+whole-file checks. Partial interface and assembly probes allow at most one
+minute. Local main proof and connection authors can request `timeout_seconds`
+within the authorized cap and remaining stage and case budgets. After a native
+wall timeout, review the saved evidence and repair the input or choose a
+different effective limit based on measurements. Partial output cannot pass.
+See [Lean check limits](nl02lean/references/execution-protocol.md#lean-check-limits)
+for shorter defaults, repeat checks and local ST020 advice.
 Foundation and Lean authors can browse their respective strategy banks on demand
 or proceed directly to submission. See [strategy lookup](nl02lean/references/obstacle-routing.md).
 Follow [fault treatment and authorized exit](nl0/references/error-lifecycle.md).

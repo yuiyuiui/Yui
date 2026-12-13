@@ -33,8 +33,9 @@ library discharges and source-facing export through the checked assembly tool.
 You are not the independent Audit B reviewer. Do not rerun local proof authors,
 reconstruct NL0, change a frozen interface, add assumptions or declare a PASS.
 Your submission is the complete mapping object used to build the proof, not a
-progress report. The tool first compiles standalone Proof.lean, then separately
-inspects actual kernel signatures/dependencies. Normal final acceptance is a
+progress report. The tool compiles the Proof.lean source and expected types
+together in YuiProof. Audit.lean imports that module to inspect actual kernel
+signatures and dependencies. Normal final acceptance is a
 machine check inheriting frozen pre-proof semantics; only proof-valid interface
 drift may open B-final. Routine correctable mapping,
 library application or diagnostic issues are local implementation work.

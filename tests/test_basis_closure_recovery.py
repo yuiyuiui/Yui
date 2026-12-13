@@ -111,6 +111,7 @@ class FinalOnlyRecovery(unittest.TestCase):
         self.assertEqual(delivery.verify(Path(job['root'])/'delivery')['scope'],'UNCONDITIONAL_LEAN')
         out=Path(job['root']);b2lean.validate_receipt(out/'b2lean');jobs.validate(job)
         self.assertFalse(result['recovery']['new_model_calls'])
+        self.assertIs(ir.load(out/'b2lean/check.json')['timeout_diagnostic_model_called'],False)
         self.assertEqual(ir.load(out/'closure-recovery.json')['prior_case_result'],bind(self.root/'case-result.json'))
         self.assertEqual(before,{p:ir.digest(p) for p in self.root.rglob('*') if p.is_file()})
         self.assertFalse((out/'nl0-to-lean').exists())
@@ -178,12 +179,22 @@ class FinalOnlyRecovery(unittest.TestCase):
     def test_failed_recovery_pauses_then_cancels_without_false_success(self):
         import execution_state
         import fault_control
-        from execution_health import StageFailure
+        import pilot_common
+        from test_translation_timeout_policy import WALL
         job=recovery.prepare(self.root)
-        failure=StageFailure('BASIS_FINAL_CLOSURE_FAILED','synthetic native failure',phase='basis-final-closure')
-        with patch.object(b2lean,'finish',side_effect=failure), \
+        root=Path(job['root'])
+        progress={}
+        def timeout(file,work,**options):
+            progress.update(ir.load(root/'execution-status.json'))
+            return dict(WALL,timeout_seconds=options['timeout'],wall_seconds=options['timeout'])
+        with patch.object(pilot_common,'_run_lean',side_effect=timeout) as native, \
                 patch.object(fault_control.Gate,'pause',side_effect=execution_state.Cancelled('explicit fixture cancellation')) as pause:
             result=case_runner.execute(job)
+        native.assert_called_once()
+        self.assertEqual(progress['phase'],'BASIS_FINAL_CLOSURE')
+        self.assertIs(progress['stage_artifacts']['timeout_diagnosis_on_native_timeout'],False)
+        self.assertIs(ir.load(root/'b2lean/check.json')['timeout_diagnostic_model_called'],False)
+        self.assertTrue(ir.load(root/'b2lean/compiler.json')['timed_out'])
         self.assertEqual(result['status'],'CANCELLED')
         self.assertEqual(result['retained_error']['status'],'BASIS_FINAL_CLOSURE_FAILED')
         self.assertFalse(pause.call_args.kwargs['resumable'])

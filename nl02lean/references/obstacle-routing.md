@@ -21,10 +21,11 @@ Normal Yui interface authors and proof queues freeze ST020 and its source,
 index and evidence at entry. A failed interface type probe, interface candidate
 check or submission, main-proof check, or auxiliary check receives
 `repair_advice` in the same tool result when Lean reports a native wall timeout
-or heartbeat exhaustion. ST020 is retrieved locally. The author chooses a
-repair and rechecks the affected candidate. On a native wall timeout, a
-separate diagnostic reviewer inspects the source and compiler output under the
-translation timeout policy.
+or heartbeat exhaustion. Local ST020 lookup makes no model call. The author
+uses the compiler output to choose a repair. After a native wall timeout,
+follow the [repeat check rules](execution-protocol.md#lean-check-limits).
+An explicit `report_proof_obstruction` request follows the separate
+[proof diagnosis route](proof-repair.md#local-proof-work).
 
 This does not enable arbitrary `find_strategies` queries. Successes, ordinary
 type errors, cancellation, provider faults, native cleanup faults and direct-arm

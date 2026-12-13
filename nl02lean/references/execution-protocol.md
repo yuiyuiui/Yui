@@ -50,23 +50,50 @@ retry wait is nonterminal, including when the foreground chat has ended. Errors
 do not authorize exit/cleanup. Reject duplicate active case IDs and existing
 output ownership. User cancellation remains an explicit terminal outcome. No adaptive priority or expensive scheduling model is used.
 
-Omitted or null `time_budget_seconds` means unlimited whole-case execution.
-Configuration also leaves stage time limits and the total token budget null. The
+By default, `case_seconds`, `stage_seconds` and the total token budget are
+null. A prepared job records its case limit in `time_budget_seconds`. The
 runtime does not cap model-call count or stop a healthy task because tool-result
-idle time exceeded a threshold. Ordinary single-file and public-library checks allow up to twenty minutes by
-default. Partial interface probes allow one minute. Whole-file assembly,
-inspection and final b2lean use their separate configured limit. A shorter
-explicit caller, stage or case limit takes precedence. A wall timeout stops
-and reaps the owned process and returns its original output with the limit to
-the author. A new request can retry; a timed-out check never accepts a proof.
-In Yui proof workers, that result and actual
-heartbeat-exhaustion results automatically include frozen ST020 `repair_advice`.
-The original worker can consult the suggestion or use its own repair method,
-then checks the unchanged target again.
-This requires no extra model call and is independent of optional free-form bank
-queries. Card hashes/revision and unavailable-advice reasons are retained with
-the original failed result. Explicit cancellation and actual execution failures
-retain their stop rules; ordinary candidate rejection permits local repair.
+idle time exceeded a threshold.
+
+## Lean check limits
+
+| Check | Authorized wall time by default | Optional shorter default |
+| --- | --- | --- |
+| Complete interface, local proof, helper or public-library module | `native_seconds` (1,200 s) | `initial_native_seconds` for the local main proof author only |
+| Partial interface probe or `probe_assembly` | At most 60 s within `native_seconds` | — |
+| Automatic or repaired `YuiProof` export | `whole_file_seconds` (1,800 s) | `initial_export_seconds` |
+| Standalone fragment, `Audit.lean` inspection or final `b2lean` closure | `whole_file_seconds` (1,800 s) per check | — |
+
+Configure the caps under `timeouts`. Each optional initial value must be
+positive, finite and within its cap. An omitted or null setting uses that cap.
+On each check or submission, the local main proof author and the connection
+author can supply positive finite `timeout_seconds` alongside the proof,
+edit or mapping. Omission uses the default for that call.
+An export request affects only `YuiProof`. Audit B local rechecks, inspection
+and final closure keep their own limits.
+
+Lean gets the shortest of the request or default, the authorized cap and the
+remaining stage and case budgets. The launcher checks both deadlines again
+after environment preparation and source capture. A timeout leaves the original
+output and limit for diagnosis. Partial output cannot pass acceptance.
+A timeout during final-only `b2lean` recovery triggers no model call.
+
+Start with the default. Read the failed input and compiler feedback, isolate
+expensive steps and fix known bottlenecks before another full check. Request
+more time when measurements justify it. Wall time and heartbeats are independent.
+Yui interface and proof authors receive local ST020 `repair_advice` or its
+unavailability reason on recognized wall or heartbeat failures. This takes no
+extra model call. Explicit cancellation and execution faults retain their own
+stop rules.
+
+The repeat check applies only to main proofs and `YuiProof` exports. It covers
+both checks and submissions in the same author session. After a native wall timeout,
+the tool refers to the previous failure if the rendered Lean input, compiler
+environment, options and effective limit all match. A request clipped to the
+same limit makes no difference. Verified successes remain reusable across
+limits. Helper checks and interface probes keep their own retry behavior.
+
+## Repair and case deadlines
 
 Proof workers may request `report_proof_obstruction` with located own evidence.
 The retained author releases its activity slot while the diagnostic uses the

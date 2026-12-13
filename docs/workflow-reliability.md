@@ -13,7 +13,7 @@ different consequences at that boundary.
 | Completed NL0 to Audit A | Current independent global gate followed by a separate packet for each local R | Index checked history once and issue only unmatched local packets. Collect independent outcomes for the current version, then repair shared interfaces together when needed. |
 | Retained review or local repair conversation | Version from the exact current manifest, with changed and removed inputs identified | A judgment or local repair submission needs current-stage readback of the changed proof and findings. Unread changes return to the same assignment. An escalation also carries the independent audit's current diagnosis. |
 | Public Lean source to pre-freeze implementation | Retained source at an immutable public Git revision, real compiler output and an owned library binding | Diagnose absent imports as dependency work. The ordinary text-material wait is for a genuinely missing document. Native and semantic acceptance remain separate. |
-| Lean interface, local proof and final export | Frozen source, actual expected types, local tasks, assembly and trust records | Existing timeout policies distinguish interface, local and whole-file work. Increase an allowance only on the corresponding recorded workload diagnosis. |
+| Lean interface, local proof and final export | Frozen source, expected types, compiler feedback and trust records | After a native wall timeout, repair the input. For a main proof or export, the same author session skips identical checks at the same effective limit. Use measurements to request more time within the [Lean check limits](../nl02lean/references/execution-protocol.md#lean-check-limits). |
 
 ## Review and repair
 

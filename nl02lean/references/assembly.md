@@ -10,13 +10,10 @@ conversation and checked candidates, separate from pre-freeze review. Normal
 final Audit B is machine-only and inherits that frozen semantic authority.
 Only a proof-valid interface deviation opens an independent B-final review.
 
-Complete-file fragment, assembly-input, export and Audit B inspection checks
-start at thirty minutes. Each actual wall timeout receives a source-located
-diagnosis. Workload-only findings allow 45 and then 60 minutes; no further
-increase is permitted. Code defects return for repair at the current allowance.
-Final b2lean closure uses the same separate whole-file policy. Local node and
-helper checks retain their six-minute increments through thirty minutes.
-Case/stage deadlines and shorter explicit check limits remain binding.
+Standalone fragment checks, export, Audit B inspection and final `b2lean`
+closure each use the whole-file cap (thirty minutes by default). The optional
+`initial_export_seconds` sets a shorter default for `YuiProof` alone. Remaining
+stage and case budgets apply throughout. See [Lean check limits](execution-protocol.md#lean-check-limits).
 
 ## Entry and immutable inputs
 
@@ -58,16 +55,17 @@ background notes; retain their node-local reference locations.
    result; do not guess that implicit inference succeeded.
 4. **Build a standalone artifact.** `Proof.lean` contains definitions, actual
    local proofs, connected conditional root, checked library discharges and
-   final `AuditBExport.P`. It is compiled before audit instrumentation is
-   appended. `assembly.json` and `assembly-compiler.json` record that real
-   complete-file outcome. A conditional fragment is not this gate.
-5. **Prepare actual audit evidence.** After standalone assembly passes, inspect
-   actual E/P kernel signatures and root closure. Carry short author
-   correspondence notes for every E and complete P; relevant definitions and
-   hidden fields remain visible to the independent reviewer. Save `Audit.lean`, `compiler.json`, `inspection.json`,
-   correspondence, source/proof hashes and the review packet. Inspection uses the configured single-native-call limit and Lean heartbeat policy. An explicitly requested cutoff or
-   actual execution failure is an incomplete inspection, not a mathematical
-   rejection. Full endpoint fidelity and kernel trust checks still apply.
+   final `AuditBExport.P`. Audit B rechecks local proofs and compiles this
+   source together with the expected types in one `YuiProof` module. Lean
+   chooses the export thread count. `compiled-module.json` binds the exact
+   input. `assembly.json` and `assembly-compiler.json` record the outcome.
+5. **Prepare actual audit evidence.** After assembly passes, `Audit.lean`
+   imports that module to inspect E/P kernel signatures and root closure.
+   Include brief correspondence notes for every E and the complete P. Keep
+   relevant definitions and hidden fields visible to the reviewer. Save `Audit.lean`,
+   `compiler.json`, `inspection.json`, correspondence, source/proof hashes and
+   the review packet. A cutoff or execution failure leaves inspection incomplete.
+   Full endpoint fidelity and kernel trust checks still apply.
 
 ## Repair and handoff
 
@@ -81,11 +79,13 @@ Final acceptance still requires a checked export and independent inspection.
 Partial `GRAPH_REPAIR_REQUIRED` / `GRAPH_UNFINISHED` rounds stay with local
 diagnosis or recovery.
 
-For an export failure, inspect `assembly-compiler.json` and the actual module
-input bound by `compiled-module.json`. The controller does not automatically
-retry the fragment. To isolate the conditional graph, use `ir.py check` with
-the selected round's `inputs/contract.json`, `inputs/plan.json` and
-`--proofs proofs.json`.
+Read `initial-feedback.json` first when present. Candidate 0 is the automatic
+build. Use its `input_kind` with `read_assembly_feedback` and inclusive `start`
+and `end` lines to inspect the failing input. For an export failure, compare
+`assembly-compiler.json` with the module input bound by `compiled-module.json`.
+The controller does not automatically retry the fragment. To isolate the
+conditional graph, use `ir.py check` with the selected round's
+`inputs/contract.json`, `inputs/plan.json` and `--proofs proofs.json`.
 
 Use `check_draft` for actual feedback and keep the saved candidate. The result
 identifies the candidate and failing layer; compiler errors precede long
@@ -95,12 +95,27 @@ Follow pagination when a short excerpt is insufficient. Correct legitimate
 mapping/library-application/connection errors without restarting proof authors.
 For library applications or representation conversions, follow the same
 [Lean implementation safeguards](lean-writing.md) used during local proof work.
-Submitting the identical checked candidate reuses its exact hash-checked native
-result; this does not create a semantic review or a new PASS.
+Submitting an identical successful candidate can reuse its verified native
+result. Reuse grants no new semantic verdict.
+
+After an export timeout, use `read_assembly_feedback` with
+`kind="local_timings"` for that candidate.
+The longest recorded local checks come first. Use them to prioritize work
+without treating them as an export profile. If useful, call `probe_assembly`
+with `candidate`, `step` and an optional `helper`. An optional `trial_body`
+lasts only for this probe. The probe has a one-minute cap, changes no proofs
+and issues no acceptance receipt.
+
+Fix the bottlenecks you can locate before the next full check. If measurements
+justify a different limit, pass `timeout_seconds` alongside `artifact` or
+`artifact_json` on a check or submission. This affects only the export.
+Editing correspondence alone or requesting a value clipped to the same
+effective limit returns the original timeout evidence in this session.
 
 The optional `proof_patches` object maps existing T IDs to replacement internal
-tactic bodies. It cannot create a missing node or change contract/plan/E/P or
-meaning-determining definitions. Native-check the complete patched proof bundle.
+tactic bodies. Registered helpers stay fixed. Patches cannot create a missing
+node or change the contract, plan, E/P or meaning-determining definitions.
+Native-check the complete patched proof bundle.
 Internal auxiliary lemmas may be proved inside those bodies; no new premise is
 allowed. Ordinary local body defects return to their owning authors; global
 proof connection is this author's responsibility.

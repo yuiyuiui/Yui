@@ -105,7 +105,7 @@ def run(job, progress):
     write(active/basis.CONTEXT,frozen['basis_context']);manifest(active)
     write(root/'basis-selection.json',{'context':bind(active/basis.CONTEXT),'inputs':bind(active/'inputs.json')})
     progress(job['case'],'BASIS_FINAL_CLOSURE',workflow=str(directory),new_proof_or_semantic_model_calls=False,
-             timeout_diagnosis_on_native_timeout=True)
+             timeout_diagnosis_on_native_timeout=False)
     # Check the job again immediately before publication, including the old
     # failure, authority bindings and confirmed process exits.
     result=b2lean.finish(directory,root/'b2lean',context=frozen['basis_context'],

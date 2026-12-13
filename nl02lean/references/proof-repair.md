@@ -27,11 +27,14 @@ machine acceptance only when the actual final artifact still matches it.
 
 ## Local proof work
 
-Each node has its own retained author. Native errors and wall timeouts return
-the original compiler output to that author. Each request runs one native
-check. Read the output, consult ST020 if useful, and retry the unchanged target
-with the same or revised candidate. Whole-file closure uses its own configured
-limit. A timeout preserves the candidate for repair.
+Each node has its own retained author. Read the saved candidate and original
+compiler output. Use ST020 if helpful. Keep the target fixed and repair the
+proof or its helpers. After a native wall timeout, `check_transition` and
+`submit_transition` share the previous failure reference for the same rendered
+input and effective limits in this session. An `edit` that restores the same
+body and helpers is insufficient on its own. If measured work warrants more
+time, pass `timeout_seconds` alongside `proof` or `edit` within the
+[Lean check limits](execution-protocol.md#lean-check-limits).
 
 `report_proof_obstruction` requests a diagnosis; it does not itself finish the
 node. The original author waits for this tool result, releases its active model
@@ -84,8 +87,9 @@ it is not a reason to resample a diagnostic or declare mathematical impossibilit
 
 ## Assembly and final machine acceptance
 
-Attempt mechanical assembly first. If it fails with an actual connection error,
-use the connection author under the immutable contract. Recheck the complete
+Automatic translation sends a complete local round directly to the Audit B
+export. For a failed connection, give the [connection author](assembly.md#repair-and-handoff)
+the original feedback under the immutable contract. Recheck the complete
 standalone file, all internal producer dependencies and actual kernel trust.
 No `sorry`, undeclared project premise or unproved substitute may remain.
 

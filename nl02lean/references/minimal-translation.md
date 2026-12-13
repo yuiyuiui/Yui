@@ -65,11 +65,13 @@ actual packet obstructions. Progress counters are passive; no idle-turn count
 cancels sibling work or authorizes interface changes.
 
 Whole-case/stage execution, total tokens and calls are unlimited by default.
-Interface authoring type checks use 60, 180 and 360 seconds, then increase by
-360 seconds up to 1800. Local proof and helper checks start at 360 seconds.
-A source-located workload diagnosis permits one increase per wall timeout.
-Code repairs retain the current limit. Keep measuring usage and allow explicit
-cancellation. Only a user-requested finite case deadline covers the entire
-translation, including preparation, queue waiting, parallel proofs, assembly
-and Audit B; later stages cannot reset that optional deadline. Preserve partial
-results and report execution health separately from mathematical acceptance.
+Partial interface and assembly probes allow at most one minute. Complete
+interface, local proof and helper checks default to twenty minutes per call.
+Whole-file checks default to thirty minutes. Local main proofs and `YuiProof`
+exports support shorter defaults and per-call requests within the
+[Lean check limits](execution-protocol.md#lean-check-limits).
+Keep measuring usage and allow explicit cancellation. Only a user-requested
+finite case deadline covers the entire translation, including preparation,
+queue waiting, parallel proofs, assembly and Audit B. Later stages cannot
+reset that deadline. Preserve partial results and report execution health
+separately from mathematical acceptance.

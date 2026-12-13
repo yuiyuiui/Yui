@@ -64,15 +64,19 @@ def audit(ctx, data):
 def translate(ctx, data):
     """Authors may consult strategy cards. Check helper declarations incrementally, compile the combined proof and audit the export.
 
-    Every native wall timeout receives a source-located diagnosis. Local checks
-    start at six minutes and rise by six to thirty only for workload findings.
-    Complete-file assembly/export/inspection and final basis closure start at
-    thirty minutes and rise by fifteen to sixty. Code repair retains its current
-    allowance; partial output from a timed-out check cannot pass acceptance.
-    A complete local round may retain GRAPH_ASSEMBLY_REPAIR_REQUIRED while
-    selection, reading and assembly preparation pass its exact bound files to
-    connection repair. Incomplete rounds remain available to diagnosis/reuse
-    under their own gates. Final acceptance requires actual compiled evidence.
+    Automatic translation sends a complete GRAPH_ASSEMBLY_PENDING round to
+    Audit B. Lean selects the thread count for the combined YuiProof export.
+    Audit.lean imports it for kernel inspection. Standalone graph checks retain
+    their fragment check. Incomplete rounds keep their own repair routes.
+
+    Ordinary Lean checks default to twenty minutes and whole-file checks to
+    thirty. Partial interface and assembly probes allow at most one minute.
+    Local main proof and connection authors may request timeout_seconds within
+    the authorized cap and remaining stage and case budgets. After a native
+    wall timeout, the same session skips identical checks at the same effective
+    limit. Review saved feedback before revising the proof or requesting more
+    time. Partial output cannot pass acceptance.
+
     OS snapshots use fresh 5/15/30-second attempts. Exhausted native cleanup
     suspends in place for the owning AI's bound diagnosis and recheck/wait or
     escalation, with one delayed recheck. Advice cannot grant process exit or

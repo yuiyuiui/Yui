@@ -35,12 +35,14 @@ model, new premise or mandatory lookup of every familiar declaration is needed.
    the small check succeeds, integrate the result and recheck the complete
    obligation; success of a helper alone does not accept the target.
 
-5. **Diagnose a bounded check.** Ordinary single-file checks allow twenty
-   minutes by default. The partial type probe has a one-minute cap. On a wall
-   timeout or heartbeat failure, use the original compiler output to isolate
-   the expensive declaration or application. Retry the same candidate when a
-   transient interruption warrants it. Shorter stage and case deadlines apply.
-   Only a successful native check can accept the candidate.
+5. **Diagnose a bounded check.** Use the saved compiler output and small
+   checks to isolate expensive declarations or applications. Repair the
+   bottlenecks you find before rechecking the whole target. After a native
+   wall timeout, submitting the same main proof and helpers at the same
+   effective limit returns the prior failure reference. If the transition
+   tool offers `timeout_seconds`, request more time when measurements justify
+   it. Stage and case deadlines still apply. More wall time cannot increase
+   Lean's heartbeat budget. Only a successful native check can accept the proof.
 
 A proof worker first checks a draft of the whole transition. Use
 `dispatch_helpers` with the failed candidate number, each missing statement,
