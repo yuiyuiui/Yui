@@ -57,6 +57,50 @@ class NativeTimeoutAdviceTests(unittest.TestCase):
                                self.plan,'T001',instruction_arm=arm,**kwargs)
         self.stages.append(stage);return stage
 
+    def test_private_author_uses_the_same_binding_for_lookup_and_st020(self):
+        core=self.root/'runtime'
+        bound=bank.reference_bindings(('lean',),self.root/'strategy-reference')
+        manifest=self.root/'runtime-manifest.json'
+        ir.write(manifest,{'runtime_root':str(core),'original_core':str(self.root/'absent'),'files':[]})
+        ir.write(self.root/'job.json',{'runtime_snapshot':{'manifest':{'sha256':bank.sha(manifest)}}})
+        with patch.object(bank,'reference_policy',return_value=bank.reference_policy()), \
+                patch.object(bank,'HERE',core/'nl02lean'),patch.object(bank,'BANK',core/'nl02lean/bank'):
+            policy=bank.freeze_native_timeout_policy(self.root/'queue',binding=bound['lean'])
+            main=self.stage(strategy_banks=bound,timeout_policy=policy)
+            private=self.stage(private_worker=True)
+        for stage in (main,private):
+            self.assertEqual(stage.strategy_banks,bound)
+            self.assertEqual(stage.native_timeout_snapshot['status'],'READY')
+            self.assertEqual(stage.native_timeout_snapshot['card_sha256'],policy['card_sha256'])
+            self.assertNotIn('find_strategies',stage.tool_names)
+        for query in ({'bank':'lean'},{'bank':'lean','ids':['ST020']}):
+            reply=main.dispatch('consult_strategy',query)
+            self.assertEqual(reply['status'],'cards' if 'ids' in query else 'catalog')
+            self.assertEqual(private.dispatch('consult_strategy',query),reply)
+
+    def test_main_and_private_authors_receive_bound_advice_only_on_resource_failure(self):
+        bound=bank.reference_bindings(('lean',),self.root/'strategy-reference')
+        policy=bank.freeze_native_timeout_policy(self.root/'queue',binding=bound['lean'])
+        with patch.object(bank,'BANK',self.root/'absent'):
+            stages=(self.stage(strategy_banks=bound,timeout_policy=policy),
+                    self.stage(private_worker=True,strategy_banks=bound))
+        for stage in stages:
+            for result,kind in [(wall_timeout(),'NATIVE_WALL_TIMEOUT'),(heartbeat_timeout(),'NATIVE_HEARTBEAT_EXHAUSTED')]:
+                with patch.object(ir,'check',return_value=result), \
+                        patch.object(stage,'rpc',side_effect=AssertionError('No extra model call')):
+                    failed=stage.dispatch('check_transition',{'proof':LIFT})
+                self.assertFalse(failed['accepted'])
+                self.assertIsNone(stage.accepted)
+                advice=failed['repair_advice']
+                self.assertEqual((advice['status'],advice['trigger']),('ADVICE_DELIVERED',kind))
+                self.assertEqual(advice['strategy']['id'],'ST020')
+                self.assertEqual(advice['card_sha256'],policy['card_sha256'])
+                self.assertEqual(stage.api_calls,0)
+        unavailable=bank.freeze_native_timeout_policy(self.root/'missing',bank=self.root/'absent')
+        stage=self.stage(strategy_banks=bound,timeout_policy=unavailable)
+        self.assertEqual(stage.native_timeout_snapshot['status'],'UNAVAILABLE')
+        self.assertEqual(stage.dispatch('consult_strategy',{'bank':'lean'})['status'],'catalog')
+
     def test_author_can_raise_a_short_local_limit_but_cannot_bypass_the_cap(self):
         import project_config
         config=ir.load(project_config.template())

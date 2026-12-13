@@ -228,6 +228,10 @@ def prepare(problem, *, track, profiles, max_concurrency=None, policy='normal',
                  'source_authority':authority,'authority_bindings':[bind(p) for p in [*source_files,*audit_files]],
                  'time_budget_seconds':time_budget_seconds,'runtime':runtime,
                  'runtime_snapshot':snapshot}
+            if track in {'full','translate'} and (resume or {}).get('mode')!='basis-final-closure':
+                import strategy_bank
+                job['optional_strategy_reference']=strategy_bank.prepare_references(
+                    root,CORE,prior if prior_run else None)
             import local_config
             local=local_config.current()
             if local is not None and not local_config.provisional():
@@ -352,6 +356,7 @@ def _validate(job, *, verify_runtime=True, verify_host=True):
     if 'resume' in job:expected.add('resume')
     if 'graph_continuation' in job:expected.add('graph_continuation')
     if 'runtime_snapshot' in job:expected.add('runtime_snapshot')
+    if 'optional_strategy_reference' in job:expected.add('optional_strategy_reference')
     if 'target_selection' in job:expected.add('target_selection')
     if 'native_components' in job:expected.add('native_components')
     if 'formalization' in job:expected.add('formalization')

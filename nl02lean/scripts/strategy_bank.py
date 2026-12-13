@@ -13,8 +13,9 @@ import tempfile
 import time
 
 HERE=Path(__file__).resolve().parents[1]
-BANK=HERE/'bank'
-BASIS_BANK=HERE.parent/'nl0/basis-bank'
+BANK_PATHS={'lean':Path('nl02lean/bank'), 'basis':Path('nl0/basis-bank')}
+BANK=HERE.parent/BANK_PATHS['lean']
+BASIS_BANK=HERE.parent/BANK_PATHS['basis']
 FAMILIES={'representation','analysis','calculation','interface','provenance','execution','unknown'}
 MAX_SCORED=64
 DOMAINS={'general','analysis','algebra','geometry','probability','number_theory',
@@ -61,7 +62,6 @@ def _case_digests(core, manifest_digest):
 
 def _standalone_binding(bank, frozen):
     """Publish one complete snapshot; retained and simultaneous authors reuse its original pins."""
-    marker = 'reference-binding.json'
     if not frozen.exists():
         frozen.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=frozen.parent) as staging:
@@ -77,14 +77,56 @@ def _standalone_binding(bank, frozen):
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(_inside(bank, relative), target)
             pins = {'source':sha(snapshot/'strategies.json'), 'index':sha(snapshot/'index.json')}
-            (snapshot/marker).write_text(json.dumps(pins))
+            (snapshot/'reference-binding.json').write_text(json.dumps(pins))
             try:
                 snapshot.rename(frozen)
             except OSError:
                 if not frozen.is_dir():
                     raise
-    pins = json.loads(_inside(frozen, marker).read_bytes())
+    return _frozen_binding(frozen)
+
+
+def _frozen_binding(frozen):
+    pins = json.loads(_inside(frozen, 'reference-binding.json').read_bytes())
     return {'path':str(frozen), 'source':pins['source'], 'index':pins['index']}
+
+
+def _case_binding(job, core, name):
+    """Read existing pins only. A legacy run may never have opened this bank."""
+    files = _case_digests(core, job['runtime_snapshot']['manifest']['sha256'])
+    rel = BANK_PATHS[name]
+    if str(rel/'strategies.json') in files:
+        return {'path':str(core/rel), 'source':files[str(rel/'strategies.json')],
+                'index':files[str(rel/'index.json')]}
+    frozen = core.parent.resolve()/'strategy-reference'/name
+    if frozen.resolve() != frozen:
+        raise ValueError('Strategy reference escapes its run')
+    if 'optional_strategy_reference' not in job and not frozen.exists():
+        return None
+    binding = _frozen_binding(frozen)
+    if 'optional_strategy_reference' in job:
+        pins = job['optional_strategy_reference'][name]
+        if any(binding[key] != pins[key] for key in ('source','index')):
+            raise ValueError('Frozen strategy binding changed')
+    return binding
+
+
+def prepare_references(root, core, prior=None):
+    """Pin optional data separately from the executable snapshot of an owned job."""
+    result = {}
+    for name, rel in BANK_PATHS.items():
+        try:
+            previous = _case_binding(prior, Path(prior['root'])/'runtime', name) if prior else None
+            source = bound_bank_data(previous)[0] if previous else core/rel
+            binding = _standalone_binding(source, root/'strategy-reference'/name)
+            bound_bank_data(binding)
+            pins = {key:binding[key] for key in ('source','index')}
+            if previous and any(previous[key] != value for key,value in pins.items()):
+                raise ValueError('Strategy reference changed during recovery')
+            result[name] = pins
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            result[name] = {'error':'The optional bank could not be bound to this run.'}
+    return result
 
 
 def reference_bindings(names, destination):
@@ -98,14 +140,10 @@ def reference_bindings(names, destination):
         try:
             if case_runtime:
                 job = json.loads(job_path.read_bytes())
-                pins = _case_digests(core, job['runtime_snapshot']['manifest']['sha256'])
-                rel = bank.relative_to(core)
-                if str(rel/'strategies.json') in pins:
-                    bindings[name] = {'path':str(bank), 'source':pins[str(rel/'strategies.json')],
-                                      'index':pins[str(rel/'index.json')]}
-                else:
+                bindings[name] = _case_binding(job, core, name)
+                if bindings[name] is None:
                     origin=json.loads((core.parent/'runtime-manifest.json').read_text())['original_core']
-                    bindings[name]=_standalone_binding(Path(origin)/rel,core.parent/'strategy-reference'/name)
+                    bindings[name]=_standalone_binding(Path(origin)/BANK_PATHS[name],core.parent/'strategy-reference'/name)
             else:
                 bindings[name] = _standalone_binding(bank, Path(destination) / name)
         except (OSError, ValueError, TypeError, KeyError, AttributeError):
@@ -214,12 +252,13 @@ def native_timeout_kind(result):
 
 def freeze_native_timeout_policy(destination, bank=None, *, binding=None):
     """Snapshot one advice card at stage entry; no search or model call."""
-    bank=Path(bank or BANK).resolve();destination=Path(destination).resolve()
+    destination=Path(destination).resolve()
     state={'policy':NATIVE_TIMEOUT_POLICY,'card_id':NATIVE_TIMEOUT_CARD,
            'status':'UNAVAILABLE','files':[],'bank_root':str(destination)}
     try:
         if binding is not None:
             bank, _, _ = bound_bank_data(binding)
+        bank=Path(bank or BANK).resolve()
         index=json.loads((bank/'index.json').read_text())
         if index.get('version')!=3 or index['source_sha256']!=sha(bank/'strategies.json'):
             raise ValueError('stale strategy index')

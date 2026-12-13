@@ -108,12 +108,6 @@ class Stage(carrier.NativeCarrier):
             self.lean_writing_rules = LEAN_WRITING_PATH.read_text(encoding='utf-8')
             self.system += '\n\n'+self.lean_writing_rules
             self.native_timeout_lean_version = ir.contract(self.cpath)['pins']['lean_version']
-            if timeout_policy is not None and timeout_policy.get('status')!='READY':
-                self.native_timeout_snapshot={**timeout_policy,'files':[]}
-            else:
-                self.native_timeout_snapshot = strategy_bank.freeze_native_timeout_policy(
-                    self.logs/'harness-snapshot/nl02lean/bank',
-                    bank=timeout_policy['bank_root'] if timeout_policy is not None else None)
             self.system += (' A native resource failure may include repair_advice from frozen ST020. '
                 'Its diagnostic suggestions are optional. Recheck a repair against the unchanged target.')
         if instruction_arm == 'direct':
@@ -208,6 +202,14 @@ class Stage(carrier.NativeCarrier):
             self.tools += [json_tool('find_strategies','Query the indexed bank using a JSON diagnostic. Fields: family, tags, facts, lean_version. Advice is not a premise.','query_json')]
         if mode in {'interface','plan','proof'}:
             strategy_bank.install_reference(self, strategy_banks)
+        if mode == 'proof' and instruction_arm == 'yui':
+            if timeout_policy is not None and timeout_policy.get('status')!='READY':
+                self.native_timeout_snapshot={**timeout_policy,'files':[]}
+            else:
+                self.native_timeout_snapshot = strategy_bank.freeze_native_timeout_policy(
+                    self.logs/'harness-snapshot/nl02lean/bank',
+                    binding=self.strategy_banks['lean'] if timeout_policy is None else None,
+                    bank=timeout_policy['bank_root'] if timeout_policy is not None else None)
         if self.private_sources:
             self.tools.append(carrier.tool('read_private_source','Read one bound source of this obligation, by document ID and inclusive line range.',
                 {'id':{'type':'string','enum':list(self.private_sources)},'start':{'type':'integer'},'end':{'type':'integer'},'column':{'type':'integer'}},['id','start','end']))
