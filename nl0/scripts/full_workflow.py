@@ -170,11 +170,19 @@ def prove_with_repair(case,frozen,destination,interface,budget,proof_budget,prog
                     'scope':'All rounds and serial diagnoses in this workflow; inherited earlier attempts remain separate in their original ledgers.'})
                 workflow.select_proof_run(destination,current)
             return proof,current
-        faults=[job['step'] for job in proof.get('jobs',[]) if
-            job.get('worker',{}).get('stage',{}).get('execution_fault') or
-            not __import__('run_resources').safe_stage_workspace(job.get('worker',{}).get('stage',{}))]
+        workers={job['step']:job.get('worker',{}).get('stage',{}) for job in proof.get('jobs',[])}
+        faults=[step for step,stage in workers.items() if stage.get('execution_fault')
+                or not __import__('run_resources').safe_stage_workspace(stage)]
+        # A live diagnosis skips proof_diagnosis.prepare. Check its worker before routing it.
+        for step,request in proof['repair_requests'].items():
+            stage=workers.get(step,{})
+            if request.get('diagnosis') and step not in faults and (
+                    stage.get('status')!='REPAIR_REQUESTED' or stage.get('repair_request')!=request
+                    or stage.get('stage_log_path')!=str((current/'workers'/step).resolve())
+                    or not record_qualification(stage)['record_context_qualified']):
+                faults.append(step)
         if faults:
-            raise StageFailure('EXECUTION_FAULT','A retired proof worker has an unconfirmed runtime/cleanup fault; do not start interface repair',
+            raise StageFailure('EXECUTION_FAULT','A proof worker has an unqualified handoff or runtime/cleanup fault',
                 phase='proof',evidence=current/'report.json',details={'affected_steps':faults,
                     'recoverability':'VERIFIED_SOFTWARE_REPAIR_REQUIRED',
                     'checkpoint':{'proof_run':str(current),'preserve_completed_work':True,'restart_whole_workflow':False}})

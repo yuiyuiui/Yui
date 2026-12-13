@@ -47,9 +47,89 @@ def qualification(result):
                                      and result.get('usage',{}).get('complete'))}
 
 
+def _repair_has_other_fault(row):
+    return (row.get('carrier_exit_verified') is False or row.get('error_pauses')
+            or any(row.get(k) for k in ('local_protocol_fault','carrier_reader_fault',
+                'tool_execution_fault','native_infrastructure_fault','operational_fault')))
+
+
+def _confirmed_repair(result):
+    """Reconcile the author's saved response with the confirmed native turn and live diagnosis."""
+    import ir
+    from native_carrier import native_recovery as recovery
+    logs=Path(result['stage_log_path'])
+    request=result['repair_request'];submission=result['submission_completion']
+    call=submission['call_id'];tool=submission['tool']
+    if (result['mode']!='proof' or result['instruction_arm']!='yui' or not result['native_thread_id']
+            or result['stop_reason']!='PROOF_REPAIR_ESCALATION' or result['task_outcome']!='PROOF_DIAGNOSIS_REQUIRED'
+            or result['identity_and_input_boundary_verified'] is not True or result['isolation_violation'] is not False
+            or not qualification(result)['identity_and_input_boundary_verified']
+            or _repair_has_other_fault(result)
+            or inspect(logs)!=result['transport_health'] or ir.load(logs/'result.json')!=result
+            or tool!='report_proof_obstruction' or not call or (logs/'accepted.json').exists()
+            or request['acceptance'] is not False or request['step']!=result['step']
+            or ir.load(logs/'proof-repair-request.json')!=request):return False
+    handoff=ir.load(logs/'handoff-results'/(recovery.digest(call)+'.json'))
+    reply=handoff['tool_result']
+    if (handoff['call_id']!=call or handoff['confirmed'] is not True or not handoff['turn_id']
+            or reply['repair_requested'] is not True or reply['accepted'] is not False
+            or reply['stage_complete'] is not False or reply['diagnosis']!=request['diagnosis']):return False
+    args={k:v for k,v in request.items() if k in ('layer','locations','candidates','explanation','source_issue')}
+    records=[r for r in json_rows(logs/'request-lifecycle.jsonl') if r.get('call_id')==call and r.get('tool')==tool]
+    if ([r['event'] for r in records]!=['TOOL_RESULT_SAVED','TOOL_RESULT_DELIVERED']
+            or records[0]['arguments_sha256']!=recovery.digest(recovery.text(args))
+            or records[0]['result_sha256']!=recovery.digest(recovery.text(reply))):return False
+    closed=any(r['event']=='interrupt_completed' and r['reason']=='QUALIFIED_PROOF_DEFECT'
+        and r['thread_id']==result['native_thread_id'] and r['turn_id']==handoff['turn_id']
+        and r['status'] in {'completed','interrupted','failed'} for r in json_rows(logs/'cancellation.jsonl'))
+    return closed and _bound_diagnosis(logs,request,result['native_thread_id'])
+
+
+def _bound_diagnosis(logs,request,author):
+    """Check the separate review and its frozen inputs against this exact obstruction."""
+    import ir,proof_diagnosis,proof_repair
+    from controller_common import bind,verify_bindings
+    diagnosis=request['diagnosis'];key=request['evidence_key']
+    report=Path(diagnosis['diagnosis_report']);out=report.parent
+    if (out.name not in {'review','private-review'} or report.name!='report.json'
+            or out.parent.name!=key or out.resolve().parent!=logs/'diagnosis-requests'/key
+            or ir.load(out/'report.json')!=diagnosis or diagnosis['actual_diagnosis']!=bind(out/'stage/accepted.json')
+            or diagnosis['route'] not in {'SOURCE_REVIEW_REQUIRED','INTERNAL_INTERFACE_REPAIR','INTERFACE_REPAIR_REQUIRED'}):
+        return False
+    review=ir.load(out/'stage/result.json')
+    if (review['mode']!='interface-proof-diagnosis' or review['status']!='ACCEPTED' or _repair_has_other_fault(review)
+            or not review['native_thread_id'] or review['native_thread_id']==author
+            or Path(review['stage_log_path'])!=out/'stage' or not diagnosis['execution']['submitted_record_qualified']
+            or record_qualification(review)!=diagnosis['execution']):return False
+    bindings=ir.load(out/'bindings.json');inputs=out/'inputs';private=out.name=='private-review'
+    origins=bindings['origins']
+    verify_bindings(origins)
+    # Both live packagers bind the copied source files, then the author's cited drafts.
+    sources=['contract.json','source.json'] if private else ['contract.json','spec.json','nl0.json']
+    if private:sources.extend(p.name for p in sorted(inputs.glob('private-source-*.txt')))
+    drafts=[logs/'lean-drafts'/f"{r['kind']}-{r['candidate']:04d}.json" for r in request['candidate_evidence']]
+    if ([r['sha256'] for r in origins[:len(sources)]]!=[ir.digest(inputs/name) for name in sources]
+            or [r['path'] for r in origins[len(sources):]]!=[str(p) for p in drafts]):return False
+    if (bindings['step']!=request['step'] or diagnosis['step']!=request['step']
+            or bindings['evidence_key']!=key or diagnosis['evidence_key']!=key
+            or bindings.get('private_obligation',False)!=private
+            or sorted(bindings['inputs'],key=lambda row:row['path'])!=[bind(p) for p in sorted(inputs.iterdir()) if p.is_file()]
+            or ir.load(inputs/'obstruction.json')!={k:v for k,v in request.items() if k!='diagnosis'}
+            or request['contract_sha256']!=ir.digest(inputs/'contract.json')
+            or request['plan_sha256']!=proof_repair.digest(ir.load(inputs/'plan.json'))
+            or request['packet_sha256']!=proof_repair.digest(ir.load(inputs/'local-packet.json'))):return False
+    value=ir.load(out/'stage/accepted.json')
+    proof_diagnosis.validate(value,out)
+    return all(diagnosis[k]==v for k,v in value.items())
+
+
 def known_transport_recovery(result, *, archived=None):
     """A real submitted record survived a disclosed transport-only interruption."""
-    if (result.get('status') not in {'ACCEPTED','BLOCKED'} or result.get('execution_health')!='FAULT'
+    repair=result.get('status')=='REPAIR_REQUESTED'
+    if repair:
+        if archived is not None or result.get('temporary_workspace_removed') is not False:return False
+    elif result.get('status') not in {'ACCEPTED','BLOCKED'} or result.get('repair_request'):return False
+    if (result.get('execution_health')!='FAULT'
             or result.get('isolation_violation') or result.get('execution_fault')
             or type(result.get('temporary_workspace_removed')) is not bool
             or not __import__('run_resources').safe_stage_workspace(result,archived=archived)):return False
@@ -93,8 +173,11 @@ def known_transport_recovery(result, *, archived=None):
         if row.get('kind')!='NATIVE_PROVIDER_ERROR':return False
         details=row.get('details')
         diagnosis=remote_retry.diagnose(details)
-        if not diagnosis['retryable'] and not explicitly_resumed(diagnosis['category'],details):return False
-    return not transport.get('uncertainty')
+        if not diagnosis['retryable'] and (repair or not explicitly_resumed(diagnosis['category'],details)):return False
+    if transport.get('uncertainty'):return False
+    if not repair:return True
+    try:return _confirmed_repair(result)
+    except (OSError,ValueError,KeyError,TypeError,AttributeError):return False
 
 
 def record_qualification(result,*,allow_blocked=False,archived=None):

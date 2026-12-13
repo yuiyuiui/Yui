@@ -7,6 +7,7 @@ import shutil
 import threading
 
 from controller_common import bind, write
+from execution_health import record_qualification
 import execution_state
 
 _active = ContextVar('yui_role_session', default=None)
@@ -162,7 +163,11 @@ class Sessions:
                 and json.loads((stage.logs/'accepted.json').read_text()).get('status')=='REVIEW_BLOCKED_INCOMPLETE')
             obsolete_proof=(role in superseded and proof_supersession
                 and result.get('status') in {'REPAIR_REQUESTED','REPAIR_WAIT'}
-                and result.get('execution_health')=='NO_RECORDED_FAULT')
+                and (result.get('execution_health')=='NO_RECORDED_FAULT' or (
+                    result['status']=='REPAIR_REQUESTED' and result.get('execution_health')=='FAULT'
+                    and result.get('step')==role[5:] and result.get('stage_log_path')==str(stage.logs.resolve())
+                    and bind(stage.logs/'result.json') in entry['records']
+                    and record_qualification(result)['record_context_qualified'])))
             if (result.get('status') != 'ACCEPTED' and not obsolete_review and not obsolete_proof) or result.get('execution_fault'):
                 raise ValueError('An unfinished/faulted role cannot be released as completed')
             write(stage.logs/'role-completion.json', {'boundary': boundary, 'evidence': bindings,

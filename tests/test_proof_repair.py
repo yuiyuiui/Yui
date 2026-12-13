@@ -16,6 +16,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 import execution_state
+import execution_health
 import full_workflow as full
 import ir
 import model_pilot
@@ -36,8 +37,8 @@ class ProofRepairTests(unittest.TestCase):
         for stage in self.stages:shutil.rmtree(stage.work,ignore_errors=True)
         self.temp.cleanup()
 
-    def stage(self,*,arm='yui',private=False):
-        stage=model_pilot.Stage(self.root/f'worker-{len(self.stages)}',self.cpath,'proof',None,
+    def stage(self,*,arm='yui',private=False,logs=None):
+        stage=model_pilot.Stage(logs or self.root/f'worker-{len(self.stages)}',self.cpath,'proof',None,
             self.plan,'T001',instruction_arm=arm,private_worker=private)
         stage.budget=concurrency.Budget(concurrency.resolve(1),role='proof')
         # Synthetic qualified diagnosis for handoff-path controls only.
@@ -336,7 +337,7 @@ class ProofRepairTests(unittest.TestCase):
         self.assertEqual(result['task_outcome'],'PROOF_DIAGNOSIS_REQUIRED')
         self.assertFalse(result['temporary_workspace_removed']);self.assertTrue(stage.work.exists());self.assertFalse((stage.logs/'accepted.json').exists())
 
-    def handoff(self,stage,events,*,repair=False,change=None,native=False,qualified=True):
+    def handoff(self,stage,events,*,repair=False,change=None,native=False,qualified=True,diagnose=None):
         """Run the actual submission, interrupt and outcome code against an offline FIFO."""
         stage.thread_id='worker'
         stage.rpc=Mock(return_value={'turn':{'id':'active'}})
@@ -344,8 +345,8 @@ class ProofRepairTests(unittest.TestCase):
         if stage.proc is None:
             stage.proc=SimpleNamespace(poll=lambda:None,stdin=io.StringIO(),stdout=io.StringIO())
             stage.process_owner={'synthetic':True}
-        stage.diagnose_obstruction=lambda *a:{'route':'SOURCE_REVIEW_REQUIRED',
-            'execution':{'submitted_record_qualified':qualified}}
+        stage.diagnose_obstruction=diagnose or (lambda *a:{'route':'SOURCE_REVIEW_REQUIRED',
+            'execution':{'submitted_record_qualified':qualified}})
         def call(name,arguments,key):
             return {'id':19,'method':'item/tool/call','params':{'tool':name,'arguments':arguments,
                 'threadId':'worker','turnId':'active','callId':key}}
@@ -418,7 +419,6 @@ class ProofRepairTests(unittest.TestCase):
         self.assertEqual(saved['proof_package'],value['proof'])
 
     def test_queued_disconnect_keeps_the_request_and_transport_fault_separate(self):
-        import execution_health
         stage=self.stage()
         ir.write(stage.logs/'native-client.json',{})
         exposure={'status':'NATIVE-CODEX-CONTEXT-CHECK-PASSED','configured_model':stage.model,'errors':[]}
@@ -431,6 +431,149 @@ class ProofRepairTests(unittest.TestCase):
         self.assertFalse(result['measurement_valid'])
         self.assertEqual(result['transport_health']['faults'][0]['details']['code'],'response_stream_disconnected')
         self.assertFalse(execution_health.record_qualification(result)['submitted_record_qualified'])
+        self.assertFalse(execution_health.record_qualification(result)['record_context_qualified'])
+
+    def faulted_repair(self,private=False):
+        """Use real diagnosis packaging, validation and carrier handoff with offline model outputs."""
+        import audit_b_mapping,run_graph
+        previous=self.root/'proof-run'
+        ir.write(self.root/'plan.json',self.plan)
+        run_graph.package(self.cpath,self.root/'plan.json',previous)
+        stage=self.stage(private=private,logs=previous/'workers/T001')
+        interface=self.root/'interface'
+        ir.write(interface/'inputs/spec.json',{'target':'fixture'})
+        shutil.copyfile(self.cpath.parent/'source.json',interface/'inputs/nl0.json')
+        ir.write(stage.logs/'native-client.json',{})
+        exposure={'status':'NATIVE-CODEX-CONTEXT-CHECK-PASSED','configured_model':stage.model,'errors':[]}
+        def review(reviewer):
+            self.addCleanup(shutil.rmtree,reviewer.work,ignore_errors=True)
+            ir.write(reviewer.logs/'result.json',{'status':'ACCEPTED','mode':'interface-proof-diagnosis',
+                'native_thread_id':'reviewer','stage_log_path':str(reviewer.logs.resolve()),'model':stage.model,
+                'temporary_workspace_removed':True,'execution_health':'NO_RECORDED_FAULT','exposure':exposure})
+            ir.write(reviewer.logs/'accepted.json',{'route':'SOURCE_REVIEW_REQUIRED','explanation':'Fixture issue',
+                'locations':[{'document':'local-packet.json','pointer':'/target'}],
+                'repair_advice':'Review the source step','comparison':self.report()['source_issue']})
+        def diagnose(author,report,out):
+            if private:return proof_diagnosis.run_private(author,report,out,budget=author.budget)
+            return proof_diagnosis.run_live(author,report,interface,out/'review',budget=author.budget)
+        with patch.object(native_client,'audit',return_value=exposure),patch.object(proof_diagnosis,'notice_source'), \
+             patch.object(audit_b_mapping.AssemblyStage,'execute',review):
+            result,value=self.handoff(stage,['tick','failed','race'],repair=True,diagnose=diagnose)
+        self.assertIsNone(value)
+        self.assertEqual(result['status'],'REPAIR_REQUESTED',result)
+        return stage,result
+
+    def route_repair(self,result):
+        row={'status':'GRAPH_REPAIR_REQUIRED','repair_requests':{'T001':result['repair_request']},
+             'jobs':[{'step':'T001','worker':{'stage':result}}]}
+        ir.write(self.root/'proof-run/report.json',row)
+        with patch.object(full.run_graph,'run',return_value=row),patch.object(full.workflow,'bound'), \
+             patch.object(full,'stage_seconds',return_value=None),patch.object(proof_diagnosis,'notice_source') as notice:
+            with self.assertRaises(full.StageFailure) as error:
+                full.prove_with_repair('neutral',{'contract':self.cpath,'plan':self.root/'plan.json'},self.root,
+                    self.root/'interface',SimpleNamespace(execution=None),None,lambda *a,**kw:None)
+        return error.exception.result['status'],notice.call_count
+
+    def test_live_diagnosis_cannot_bypass_unqualified_faulted_worker(self):
+        stage,result=self.faulted_repair()
+        (stage.logs/'request-lifecycle.jsonl').unlink()
+        self.assertFalse(execution_health.record_qualification(result)['record_context_qualified'])
+        self.assertEqual(self.route_repair(result),('EXECUTION_FAULT',0))
+
+    def test_transport_repair_is_context_only_and_superseded_role_can_close(self):
+        import proof_reuse,role_sessions
+        from controller_common import bind
+        stage,result=self.faulted_repair()
+        checked=execution_health.record_qualification(result,allow_blocked=True)
+        self.assertTrue(checked['record_context_qualified'] and checked['recovered_transport'])
+        self.assertEqual(checked['execution_health'],'FAULT')
+        for flag in ('submitted_record_qualified','execution_qualified','measurement_valid'):
+            self.assertFalse(checked[flag])
+        with self.assertRaises(full.StageFailure):
+            execution_health.require_review_execution(result,stage.logs)
+        self.assertEqual(execution_health.budget_outcome([result]),'UNFINISHED_WITH_EXECUTION_FAULT')
+        self.assertEqual(self.route_repair(result),('PROOF_REVIEW_REQUIRED',1))
+        proof_diagnosis.prepare(self.root/'proof-run','T001',self.root/'interface',self.root/'prepared')
+        ir.write(stage.logs/'lean-drafts/proof-0001.json',{'proof':LIFT,'statement':'own','check':{'exit_code':1}})
+        current=self.stage()
+        proof_reuse.restore_repair_drafts(current,self.root/'proof-run')
+        self.assertEqual(current.own_lean_drafts['proof'][1]['check']['status'],'RETAINED_UNACCEPTED_CANDIDATE')
+        self.assertIsNone(current.accepted)
+        sessions=role_sessions.Sessions()
+        sessions.roles['lean:T001']={'stage':stage,'records':[bind(stage.logs/'result.json')]}
+        stage.proc=None  # Offline FIFO has no live child. Run the real workspace release.
+        with self.assertRaises(ValueError):sessions.close_all('WORKFLOW_FINALIZED',[self.cpath])
+        sessions.close_all('WORKFLOW_FINALIZED',[self.cpath],superseded={'lean:T001'})
+        self.assertFalse(stage.work.exists())
+        self.assertTrue(execution_health.record_qualification(result)['record_context_qualified'])
+        self.assertEqual(ir.load(stage.logs/'role-completion.json')['submission'],bind(stage.logs/'result.json'))
+        self.assertFalse((stage.logs/'accepted.json').exists())
+
+    def test_private_transport_repair_returns_only_to_parent(self):
+        import proof_obligations
+        stage,result=self.faulted_repair(private=True)
+        with patch.object(proof_obligations,'problem_result',side_effect=lambda *args,**kw:args[3]):
+            self.assertEqual(proof_obligations.worker_outcome(None,stage.logs.parent,1,result,None),'needs_parent_repair')
+            (stage.logs/'cancellation.jsonl').unlink()
+            self.assertEqual(proof_obligations.worker_outcome(None,stage.logs.parent,1,result,None),'execution_error')
+
+    def test_repair_rejects_mixed_faults_and_invalid_author_context(self):
+        stage,result=self.faulted_repair()
+        def reject(row):
+            ir.write(stage.logs/'result.json',row)
+            checked=execution_health.record_qualification(row,allow_blocked=True)
+            self.assertFalse(checked['record_context_qualified'])
+            self.assertFalse(checked['submitted_record_qualified'])
+        for key,value in [('execution_fault','controller'),('tool_execution_fault','tool'),
+                ('operational_fault',{'cleanup_confirmed':False}),('local_protocol_fault','invalid RPC'),
+                ('carrier_reader_fault','invalid JSON'),('native_infrastructure_fault','host error'),
+                ('carrier_exit_verified',False),('isolation_violation',True),('workspace_retention',{}),
+                ('temporary_workspace_removed',True),
+                ('exposure',{**result['exposure'],'configured_model':'other'}),('instruction_arm','direct'),
+                ('native_thread_id','other'),('submission_completion',{}),('stop_reason','DEADLINE'),
+                ('status','ACCEPTED'),('status','REPAIR_WAIT'),('repair_request',{})]:
+            with self.subTest(key=key,value=value):reject({**result,key:value})
+        # Include each additional error in the actual log and its corresponding summary.
+        for name,event in [('native-errors.jsonl',{'error':{'code':'native_unknown_error'}}),
+                           ('native-errors.jsonl',{'error':{'code':'local_tool_error'}}),
+                           ('carrier-reader-errors.jsonl',{'message':'reader failed'})]:
+            with self.subTest(event=event):
+                path=stage.logs/name;before=path.read_bytes() if path.exists() else b''
+                model_pilot.carrier.append(path,event)
+                reject({**result,'transport_health':execution_health.inspect(stage.logs)})
+                path.write_bytes(before)
+        ir.write(stage.logs/'result.json',result)
+        self.assertTrue(execution_health.record_qualification(result)['record_context_qualified'])
+
+    def test_repair_rechecks_handoff_and_diagnosis_before_role_release(self):
+        import role_sessions
+        from controller_common import bind
+        stage,result=self.faulted_repair()
+        sessions=role_sessions.Sessions()
+        sessions.roles['lean:T001']={'stage':stage,'records':[bind(stage.logs/'result.json')]}
+        out=Path(result['repair_request']['diagnosis']['diagnosis_report']).parent
+        handoff=next((stage.logs/'handoff-results').glob('*.json'))
+        for path,changes in [(handoff,{'confirmed':False}),(handoff,{'turn_id':'other'}),
+                (handoff,{'tool_result':{**ir.load(handoff)['tool_result'],'next_action':'changed'}}),
+                (stage.logs/'proof-repair-request.json',{'acceptance':True}),
+                (out/'stage/result.json',{'native_thread_id':'worker'}),
+                (out/'stage/result.json',{'local_protocol_fault':'invalid RPC'}),
+                (out/'stage/result.json',{'execution_health':'FAULT'}),
+                (out/'stage/accepted.json',{'route':'UNRESOLVED'}),(out/'report.json',{'execution':{}}),
+                (out/'bindings.json',{'evidence_key':'different'}),(out/'bindings.json',{'origins':[]}),
+                (out/'inputs/plan.json',{'terminal':'T999'}),(out/'inputs/obstruction.json',{'step':'T999'}),
+                (out/'inputs/local-packet.json',{'target':'other'}),(self.cpath,{'id':'changed'})]:
+            with self.subTest(file=path.name,field=list(changes)):
+                before=path.read_bytes()
+                ir.write(path,{**ir.load(path),**changes})
+                try:
+                    self.assertFalse(execution_health.record_qualification(result)['record_context_qualified'])
+                    with self.assertRaises(ValueError):
+                        sessions.close_all('WORKFLOW_FINALIZED',[self.cpath],superseded={'lean:T001'})
+                finally:path.write_bytes(before)
+        self.assertTrue(stage.work.exists())
+        self.assertFalse((stage.logs/'role-completion.json').exists())
+        self.assertTrue(execution_health.record_qualification(result)['record_context_qualified'])
 
     def test_damaged_submission_cannot_authorize_a_drain(self):
         for name,repair in [('request-lifecycle.jsonl',False),('lean-drafts/proof-0001.json',False),
