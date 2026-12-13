@@ -43,6 +43,7 @@ class PostprocessingTests(unittest.TestCase):
         return stage,mapping.ir.load(out/'inputs/mapping.json')
 
     def test_initial_export_timeout_blocks_wording_only_checks_until_proof_changes(self):
+        import execution_state
         actual=pilot_common._run_lean
         exports=[];inspections=[]
         def controlled(file,work,**options):
@@ -62,6 +63,15 @@ class PostprocessingTests(unittest.TestCase):
             self.assertIn('YuiExpected',page('assembly_inputs')['text'])
             self.assertIn('original stderr',page('assembly_stderr')['text'])
             self.assertFalse(page('../../outside')['accepted'])
+            self.assertIn('T001',page('local_timings')['text'])
+            recorder=execution_state.Recorder(self.root/'probe-run','probe',mapping.concurrency.resolve(1),
+                                              time_budget_seconds=50)
+            self.addCleanup(recorder.close,'CONTROL_FINISHED')
+            with execution_state.activate(recorder,'assembly'):
+                trial=stage.dispatch('probe_assembly',dict(candidate=0,step='T001',trial_body='simpa using h_H001.symm'))
+            self.assertTrue(trial.get('probe_compiled'),trial)
+            self.assertFalse(trial['stage_complete'])
+            self.assertLess(trial['timeout_seconds'],50)
             count=native.call_count
             value['entries']['P']['correspondence']['explanation']='The same target by the same direct encoding.'
             blocked=stage.dispatch('check_draft',{'artifact':value})
@@ -189,6 +199,160 @@ class PostprocessingTests(unittest.TestCase):
         out=self.root/'author';mapping.ir.write(out/'authority.json',{'workflow':str(directory)})
         frozen={'authority':{'fragment':str(ip)},'contract':str(cp)}
         return mapping.MappingContract(out),value,frozen
+
+    def failed_connection(self, *, helpers=False):
+        import local_helpers
+        validator,value,frozen=self.prepared()
+        if helpers:
+            cp=Path(frozen['contract']);plan=mapping.ir.load(cp.parent/'plan.json')
+            path=cp.parent.parent/'proofs.json';bundle=mapping.ir.load(path)
+            rows=[]
+            for i,body in enumerate(('exact h_M001','exact h_M001','exact @yui_aux_0001 a b h_M001')):
+                result=mapping.ir.check_auxiliary(cp,plan,'T001','a+b=b+a',body,helpers=rows,
+                                                  out=self.root/'helper-checks'/str(i))
+                self.assertTrue(result.get('auxiliary_valid'),result)
+                rows.append(local_helpers.append(cp,plan,'T001',rows,'a+b=b+a',body,result))
+            bundle['proofs']['T001']=local_helpers.package(cp,plan,'T001','exact @yui_aux_0003 a b h_M001',rows)
+            mapping.ir.write(path,bundle)
+        stage=mapping.AssemblyStage(validator.out/'stage',mapping.PROMPT,phase='audit-b-assembly',
+                                    library=False,validator=validator)
+        self.addCleanup(stage.release_resources,'USER_CANCELLED')
+        self.assertIn('probe_assembly',stage.tool_names)
+        prior=dict(exit_code=0,wall_seconds=0,native_reused=True,observed_native_wall_seconds=633.74)
+        with patch.object(mapping.workflow,'bound',return_value=frozen), \
+                patch.object(mapping.ir,'check',return_value=prior), \
+                patch.object(pilot_common,'_run_lean',return_value=export_timeout(1800)):
+            failed=stage.dispatch('check_draft',{'artifact':value})
+        self.assertFalse(failed['accepted'])
+        self.assertIn('1800',failed['error'])
+        return stage,value,frozen
+
+    def test_local_timings_and_real_probes_leave_formal_submission_unchecked(self):
+        import execution_state
+        stage,value,frozen=self.failed_connection(helpers=True)
+        author=stage.validator.out
+        problem=self.root/'problem.md';problem.write_text('Assembly probe isolation.')
+        job=harness_support.direct_controller_job(problem,track='full',profiles=harness_support.PROFILES,
+                                                  output=self.root/'owned')
+        recorder=execution_state.Recorder(Path(job['root']),'probe',mapping.concurrency.resolve(1))
+        self.addCleanup(recorder.close,'CONTROL_FINISHED')
+        args={'candidate':1,'step':'T001'}
+        def snapshot():
+            return {p:mapping.ir.digest(p) for p in author.rglob('*') if p.is_file() and stage.logs not in p.parents}
+        saved=snapshot()
+        actual=pilot_common._run_lean
+        sources=[]
+        def trace(file,work,**options):
+            sources.append((file.name,file.read_text(),options['timeout']))
+            return actual(file,work,**options)
+        with execution_state.activate(recorder,'assembly'),patch.object(pilot_common,'_run_lean',side_effect=trace), \
+                patch.object(mapping.workflow,'bound',return_value=frozen), \
+                patch.object(mapping.audit_b,'build',wraps=mapping.audit_b.build) as build:
+            page=stage.dispatch('read_assembly_feedback',dict(candidate=1,kind='local_timings',start=1,end=4))
+            self.assertIn('Historical local',page['scope'])
+            self.assertIn('T001 633.740s',page['text'])
+            self.assertIn('T001 yui_aux_0003',page['text'])
+            forward=stage.dispatch('probe_assembly',dict(args,helper='yui_aux_0001',
+                trial_body='exact @yui_aux_0002 a b h_M001'))
+            self.assertIn('forward',forward['error'])
+            self.assertEqual(sources,[])
+            node=stage.dispatch('probe_assembly',args)
+            helper=stage.dispatch('probe_assembly',dict(args,helper='yui_aux_0003',
+                trial_body='exact @yui_aux_0002 a b h_M001'))
+            for result in (node,helper):
+                self.assertTrue(result.get('probe_compiled'),result)
+                self.assertFalse(result['accepted'])
+                self.assertFalse(result['stage_complete'])
+                self.assertEqual(result['scope'],'DIAGNOSTIC_ONLY')
+                self.assertEqual(result['timeout_seconds'],60)
+            self.assertEqual([(n,s) for n,_,s in sources],[('Probe.lean',60)]*2)
+            self.assertIn('theorem T001',sources[0][1])
+            self.assertIn('theorem yui_aux_0002',sources[1][1])
+            self.assertNotIn('theorem yui_aux_0001',sources[1][1])
+            self.assertNotIn('theorem yui_aux_0003',sources[1][1])
+            self.assertEqual(snapshot(),saved)
+            self.assertIsNone(stage.accepted)
+            self.assertEqual(stage.validator.attempt,1)
+            self.assertFalse(stage.validator.checked)
+            self.assertFalse(stage.local_helpers)
+            self.assertFalse((recorder.root/'native-local-checks').exists())
+            self.assertFalse((recorder.root/'compiled-proofs').exists())
+            build.assert_not_called()
+            value['library_terms']['M001']='simpa using Nat.add_comm a b'
+            final=stage.dispatch('submit_draft',{'artifact':value})
+            self.assertTrue(final['stage_complete'],final)
+            self.assertEqual(final['validation']['status'],'AUDIT-B-MECHANICAL-PASSED')
+            self.assertEqual(build.call_count,1)
+            self.assertEqual(sources[2][0],'Check.lean')
+            self.assertTrue(sources[3][0].startswith('YuiProof'))
+            self.assertEqual(sources[4][0],'Audit.lean')
+            self.assertEqual(len(sources),5)
+            self.assertIn('exact @yui_aux_0001 a b h_M001',sources[3][1])
+            self.assertIn('error',stage.dispatch('probe_assembly',args))
+
+    def test_probe_rejects_unbound_inputs_and_diagnosis_role(self):
+        stage,_,_=self.failed_connection()
+        args={'candidate':1,'step':'T001'}
+        with patch.object(mapping.ir,'run_lean',side_effect=AssertionError('Invalid probe ran Lean')):
+            for change in ({'candidate':0},{'candidate':2},{'candidate':True},{'step':'T099'},
+                           {'helper':'yui_aux_0001'},{'trial_body':'sorry'},{'trial_body':''},
+                           {'path':'../other'},{'timeout_seconds':1000}):
+                with self.subTest(change=change):
+                    reply=stage.dispatch('probe_assembly',{**args,**change})
+                    self.assertFalse(reply['stage_complete'])
+                    self.assertFalse(reply['accepted'])
+                    self.assertIn('error',reply)
+            import proof_diagnosis
+            diagnostic=mapping.protocol.Contract(proof_diagnosis.artifact_schema(),lambda value: {})
+            for i,(phase,validator) in enumerate([('interface-proof-diagnosis',diagnostic),
+                                                 ('interface-proof-diagnosis',stage.validator),
+                                                 ('audit-b-assembly',diagnostic)]):
+                diagnosis=mapping.AssemblyStage(self.root/f'diagnosis-{i}','Isolated diagnosis.',
+                    phase=phase,library=False,validator=validator)
+                self.addCleanup(diagnosis.release_resources,'USER_CANCELLED')
+                self.assertNotIn('probe_assembly',diagnosis.tool_names)
+                denied=diagnosis.dispatch('probe_assembly',args)
+                self.assertFalse(denied['stage_complete'])
+                self.assertIn('error',denied)
+                denied=diagnosis.dispatch('read_assembly_feedback',dict(candidate=1,kind='local_timings',start=1,end=10))
+                self.assertIn('error',denied)
+            bundle=stage.validator.out/'proof-bundles/0001.json'
+            bundle.write_bytes(bundle.read_bytes()+b' ')
+            self.assertIn('stale audit input',stage.dispatch('probe_assembly',args)['error'])
+            feedback=stage.validator.out/'feedback/0001.json'
+            mapping.ir.write(feedback,{'native_candidate':str(self.root/'foreign')})
+            self.assertIn('Invalid own native candidate',stage.dispatch('probe_assembly',args)['error'])
+
+    def test_probe_failures_are_diagnostics_only_and_respect_short_limits(self):
+        from test_native_timeout_advice import heartbeat_timeout
+        stage,_,_=self.failed_connection()
+        args=dict(candidate=1,step='T001',trial_body='simpa using h_M001')
+        cases=[(export_timeout(60),'NATIVE_WALL_TIMEOUT'),
+               (heartbeat_timeout(),'NATIVE_HEARTBEAT_EXHAUSTED'),
+               (dict(export_timeout(60),exit_code=0,stdout='partial successful output'),'INCOMPLETE_OUTPUT'),
+               (dict(exit_code=1,stdout='type mismatch',stderr=''),'LEAN_ERROR')]
+        with patch.object(pilot_common,'_run_lean',side_effect=[r for r,_ in cases]) as native:
+            for raw,kind in cases:
+                reply=stage.dispatch('probe_assembly',args)
+                self.assertEqual(reply.get('failure_kind'),kind,reply)
+                self.assertEqual(reply['error_kind'],raw.get('error_kind'))
+                self.assertFalse(reply['stage_complete'] or reply['accepted'] or reply['probe_compiled'])
+                self.assertIn(raw['stdout'].strip(),reply['diagnostic'])
+            self.assertEqual([c.kwargs['timeout'] for c in native.call_args_list],[60]*len(cases))
+        stage.timeout=15
+        with patch.object(pilot_common,'_run_lean',return_value=heartbeat_timeout()) as native:
+            stage.dispatch('probe_assembly',args)
+            self.assertTrue(native.call_args.kwargs['stage_limited'])
+            self.assertLessEqual(native.call_args.kwargs['timeout'],15)
+        self.assertEqual(stage.lean_calls,len(cases)+1)
+        self.assertEqual(stage.validator.attempt,1)
+        self.assertEqual(list(stage.validator.timeouts.values())[0]['timeout_seconds'],1800)
+        self.assertEqual(len(stage.validator.timeouts),1)
+        self.assertFalse(stage.validator.checked)
+        self.assertFalse((stage.validator.out/'accepted-mapping-path.json').exists())
+        self.assertIsNone(stage.accepted)
+        logs=[json.loads(line) for line in (stage.logs/'tools.jsonl').read_text().splitlines()]
+        self.assertEqual(sum(row['tool']=='probe_assembly' for row in logs),len(cases)+1)
 
     def test_assembly_input_reader_keeps_the_actual_failed_module_and_expected_type_lines(self):
         import helper_modules

@@ -8,12 +8,14 @@ import json
 from pathlib import Path
 import shutil
 import sys
+import time
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[2]/'nl0/scripts'))
 from controller_common import CORE, bind, write, manifest
 sys.path.insert(0,str(CORE/'nl0/scripts'))
 sys.path.insert(0,str(CORE/'nl02lean/scripts'))
 import ir
+import artifact_protocol as protocol
 import audit_b
 import helper_modules
 import lean_timeout_policy
@@ -44,6 +46,14 @@ automatic build. Use its input_kind with read_assembly_feedback to inspect
 the exact lines reported by Lean. After an export timeout, editing only
 correspondence text cannot change the compilation. Repair the Lean input
 before requesting another check at the same limit.
+Use read_assembly_feedback with kind="local_timings" for that candidate
+before probing. The slowest historical local checks appear first. These
+times help prioritize investigation and do not measure the export itself.
+If needed, use probe_assembly on one step or one of its helpers under a
+short limit. An optional trial_body applies only to this probe. A probe
+cannot update a helper or accept a proof. A short timeout alone does not
+identify the cause.
+Address the bottlenecks you can locate before the next complete check.
 Complete endpoint correspondence and the standalone proof export for the frozen
 proof. Read the source inventory, contract/plan and initial mapping; consult
 original definitions and relevant proof bodies when needed. Preserve the
@@ -145,7 +155,6 @@ class MappingContract:
 
     @property
     def schema(self):
-        import artifact_protocol as protocol
         directory=Path(ir.load(self.out/'authority.json')['workflow'])
         selected=workflow.proof_run(directory)
         c=ir.contract(selected/'inputs/contract.json')
@@ -155,7 +164,6 @@ class MappingContract:
         return shape
 
     def __call__(self,value):
-        import artifact_protocol as protocol
         authority=ir.load(self.out/'authority.json');directory=Path(authority['workflow'])
         frozen=workflow.bound(directory)
         selected=workflow.proof_run(directory)
@@ -229,8 +237,46 @@ def diagnostics(candidate):
     return '\n'.join(excerpts)[:24000]
 
 
+def local_timings(proofs, checks):
+    """Page original native durations, including the observation behind a cache hit."""
+    rows=[]
+    def add(label, check):
+        seconds=check.get('observed_native_wall_seconds')
+        if seconds is None and not check.get('native_reused'):
+            seconds=check.get('wall_seconds')
+        if seconds is not None:
+            rows.append((seconds,label))
+    for step,proof in proofs.items():
+        add(step,checks.get(step,{}))
+        if isinstance(proof,dict):
+            for row in proof['helpers']:
+                add(step+' '+row['name'],row['check'])
+    return '\n'.join(f'{label} {seconds:.3f}s' for seconds,label in sorted(rows,reverse=True))
+
+
+def probe_source(manifest, proofs, step, helper=None, trial_body=None):
+    """Render one local target without changing the candidate's registered proofs."""
+    import local_helpers
+    ir.need(step in proofs,'Select an existing step in this candidate')
+    cp=Path(manifest['contract']);plan=ir.load(manifest['plan'])
+    proof=proofs[step]
+    if helper is None:
+        if trial_body is not None:
+            proof={**proof,'body':trial_body} if isinstance(proof,dict) else trial_body
+        return ir.render(cp,plan,{step:proof},only=step)
+    rows=proof['helpers'] if isinstance(proof,dict) else []
+    for index,row in enumerate(rows):
+        if row['name']==helper:
+            body=row['proof'] if trial_body is None else trial_body
+            # Audit B validated the full package. Its bound receipts may require a
+            # larger prefix than the transitive declarations used by this probe.
+            needed=local_helpers.required(rows[:index],row['statement']+'\n'+body)
+            return ir.render_auxiliary(cp,plan,step,row['statement'],body,helpers=needed,validated=True)
+    raise ValueError('Select an existing helper of the requested step')
+
+
 class AssemblyStage(ArtifactStage):
-    """One author thread with read-only access to its own assembly feedback."""
+    """One connection author with read-only diagnostics for its own candidates."""
     FILES={'proof_source':'Proof.lean','audit_source':'Audit.lean','assembly_inputs':None,
            'mechanical':'mechanical.json','assembly':'assembly.json','inspection':'inspection.json',
            'compiler_stdout':'compiler.json','compiler_stderr':'compiler.json',
@@ -238,45 +284,104 @@ class AssemblyStage(ArtifactStage):
 
     def __init__(self,*args,**kwargs):
         super().__init__(*args,**kwargs)
+        kinds=['mapping','feedback',*self.FILES]
+        if self.artifact_phase=='audit-b-assembly' and isinstance(self.validator,MappingContract):
+            kinds.append('local_timings')
+            self.tools.append(pilot.carrier.tool('probe_assembly',
+                'Diagnose one candidate step or named helper. Optional temporary tactic body. No acceptance or edits.',
+                {'candidate':{'type':'integer','minimum':0},'step':protocol.TEXT,
+                 'helper':protocol.TEXT,'trial_body':protocol.TEXT},['candidate','step']))
+            self.probe_schema=self.tools[-1]['inputSchema']
         self.tools.append(pilot.carrier.tool('read_assembly_feedback',
             'Read own generated proof or native diagnostics by candidate ID and inclusive line bounds. Use 0 for the automatic build when initial-feedback.json is present.',
-            {'candidate':{'type':'integer'},'kind':{'type':'string','enum':['mapping','feedback',*self.FILES]},
+            {'candidate':{'type':'integer'},'kind':{'type':'string','enum':kinds},
              'start':{'type':'integer'},'end':{'type':'integer'},'column':{'type':'integer'}},['candidate','kind','start','end']))
         self.tool_names={t['name'] for t in self.tools}
 
+    def _native_candidate(self,number):
+        if number==0:
+            native=self.validator.initial
+            ir.need(not native.is_symlink(),'Invalid initial audit binding')
+        else:
+            out=self.validator.out
+            feedback=ir.load(out/'feedback'/f'{number:04d}.json')
+            native=Path(feedback.get('native_candidate') or out/'candidates'/f'{number:04d}')
+            ir.need(native.resolve().is_relative_to((out/'candidates').resolve()),'Invalid own native candidate binding')
+        return native
+
+    def _probe(self,source):
+        from native_workspace import temporary
+        from strategy_bank import native_timeout_kind
+        with temporary('yui-assembly-probe-',logs=self.logs) as work:
+            (work/'input').mkdir();(work/'output').mkdir()
+            file=work/'output/Probe.lean';file.write_text(source)
+            native=ir.run_lean(file,work,timeout=lean_timeout_policy.probe_seconds())
+            self.lean_calls+=1
+        compiled=ir.native_succeeded(native)
+        failure=native_timeout_kind(native) or native.get('error_kind')
+        if native.get('cancelled'):failure='CANCELLED'
+        elif not compiled and native.get('exit_code')==0:failure='INCOMPLETE_OUTPUT'
+        return {'scope':'DIAGNOSTIC_ONLY','accepted':False,'stage_complete':False,
+                'probe_compiled':compiled,'failure_kind':None if compiled else failure or 'LEAN_ERROR',
+                'lean_sha256':hashlib.sha256(source.encode()).hexdigest(),
+                'timeout_seconds':native.get('timeout_seconds',native.get('native_limits',{}).get('timeout_seconds')),
+                'diagnostic':ir.compiler_feedback(native,4000),
+                **{key:native.get(key) for key in ('exit_code','timed_out','timeout_scope','error_kind','cancelled','wall_seconds')}}
+
     def dispatch(self,name,args):
-        if name!='read_assembly_feedback':return super().dispatch(name,args)
-        if not hasattr(self.validator,'attempt'):
-            return {'accepted':False,'error':'This assignment is connection diagnosis; read its declared inputs before reporting the repair route.'}
+        if name not in ('read_assembly_feedback','probe_assembly'):return super().dispatch(name,args)
+        start=time.monotonic()
         try:
-            number=args['candidate'];kind=args['kind']
+            ir.need(hasattr(self.validator,'attempt'),'This assignment is connection diagnosis. Read its declared inputs.')
+            probe=name=='probe_assembly'
+            kind=None if probe else args['kind']
+            if probe or kind=='local_timings':
+                ir.need('probe_assembly' in self.tool_names,'Only the connection author can diagnose a candidate')
+            if probe:
+                ir.need(self.accepted is None,'Stage is already complete')
+                protocol.validate(args,self.probe_schema)
+            number=args['candidate']
             initial=getattr(self.validator,'initial',None)
             first=0 if initial is not None else 1
             if type(number) is not int or not first<=number<=self.validator.attempt:
                 raise ValueError('Read an existing own candidate number')
             out=self.validator.out
-            if kind in {'mapping','feedback'}:
+            if probe or kind=='local_timings':
+                native=self._native_candidate(number)
+                mechanical=ir.load(native/'mechanical.json')
+                ir.need(mechanical['manifest_sha256']==ir.digest(native/'manifest.json'),'Changed candidate manifest')
+                manifest=audit_b.bound_inputs(native)
+                proofs=ir.load(manifest['proofs'])['proofs']
+                if probe:
+                    source=probe_source(manifest,proofs,args['step'],args.get('helper'),args.get('trial_body'))
+                else:
+                    text=local_timings(proofs,mechanical['local_checks'])
+            elif kind in {'mapping','feedback'}:
                 if number==0:
                     path=out/'inputs'/('mapping.json' if kind=='mapping' else 'initial-feedback.json')
                 else:
                     path=out/('drafts' if kind=='mapping' else 'feedback')/f'{number:04d}.json'
                 text=path.read_text()
             else:
-                if number==0:
-                    native=initial
-                    if native.is_symlink():raise ValueError('Invalid initial audit binding')
-                else:
-                    feedback=ir.load(out/'feedback'/f'{number:04d}.json')
-                    native=Path(feedback.get('native_candidate') or out/'candidates'/f'{number:04d}')
-                    if not native.resolve().is_relative_to((out/'candidates').resolve()):raise ValueError('Invalid own native candidate binding')
+                native=self._native_candidate(number)
                 path=(helper_modules.compiled_input(native) if kind=='assembly_inputs'
                       else native/self.FILES[kind])
                 text=(ir.load(path)['stdout' if kind.endswith('stdout') else 'stderr']
                       if kind.endswith(('stdout','stderr')) else path.read_text())
-            result=read_page(text,args['start'],args['end'],column=args.get('column',0),metadata={'candidate':number,'kind':kind})
+            if not probe:
+                metadata={'candidate':number,'kind':kind}
+                if kind=='local_timings':
+                    metadata['scope']='Historical local checks for diagnosis only. Missing durations omitted. Not export timings.'
+                result=read_page(text,args['start'],args['end'],column=args.get('column',0),metadata=metadata)
+        except TimeoutError:
+            raise
         except (OSError,ValueError,KeyError,TypeError) as error:
-            result={'accepted':False,'error':str(error)}
-        pilot.carrier.append(self.logs/'tools.jsonl',{'tool':name,'arguments':args,'result':result,'wall_seconds':0})
+            result={'accepted':False,'stage_complete':False,'error':str(error)}
+        else:
+            if probe:
+                with lean_timeout_policy.stage_scope(self):
+                    result=self._probe(source)
+        pilot.carrier.append(self.logs/'tools.jsonl',{'tool':name,'arguments':args,'result':result,'wall_seconds':time.monotonic()-start})
         return result
 
 
