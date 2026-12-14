@@ -172,6 +172,29 @@ class LocalHelperTests(unittest.TestCase):
         self.assertEqual(ir.load(registry),self.proof['helpers'])
         self.assertEqual(stage.local_helpers,self.proof['helpers'])
 
+    def test_replacement_renews_a_dependent_and_preserves_an_independent_receipt(self):
+        stage=model_pilot.Stage(self.root/'selective',self.cp,'proof',None,self.plan,'T001')
+        self.addCleanup(stage.release_resources,'USER_CANCELLED')
+        rows=copy.deepcopy(self.proof['helpers'])
+        statement=rows[0]['statement']
+        # Give the independent declaration a real in-file receipt with an empty dependency set.
+        with patch.object(helper_modules,'replay',return_value=None):
+            native=ir.check_auxiliary(self.cp,self.plan,'T001',statement,LIFT,out=self.root/'independent')
+        self.assertEqual(native['checked_helpers'],[])
+        rows.append(local_helpers.append(self.cp,self.plan,'T001',rows,statement,LIFT,native))
+        stage.local_helpers=rows
+        replacement='intro r\nexact (enorm_eq_iff_norm_eq).2 (h_H001 r)'
+        with patch.object(ir,'check_auxiliary',wraps=ir.check_auxiliary) as checks:
+            reply=stage.dispatch('check_auxiliary',dict(replace=rows[0]['name'],statement=statement,proof=replacement))
+        self.assertEqual(reply['helper']['name'],rows[0]['name'])
+        self.assertEqual([c.args[4] for c in checks.call_args_list],[replacement,rows[1]['proof']])
+        revised=stage.local_helpers
+        self.assertEqual([(r['name'],r['statement']) for r in revised],[(r['name'],r['statement']) for r in rows])
+        self.assertNotEqual(revised[1]['check']['lean_sha256'],rows[1]['check']['lean_sha256'])
+        self.assertEqual(revised[2],rows[2])
+        self.assertEqual(ir.load(stage.logs/'local-helpers.json'),revised)
+        self.assertEqual(rows[:2],self.proof['helpers'])
+
     def test_checked_helpers_remain_discoverable_without_becoming_premises(self):
         self.assertEqual(len(self.proof['helpers']),2)
         self.assertEqual(self.proof['helpers'][1]['dependencies'],['yui_aux_0001'])

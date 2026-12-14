@@ -34,6 +34,23 @@ def required(rows, text):
     return [row for row in rows if row['name'] in needed]
 
 
+def _verify_source(cpath, plan, step, options, prefix, row):
+    """Check the receipt against the declarations visible at this position."""
+    import helper_modules, ir
+    check = row['check']
+    if 'module_check' in check:
+        helper_modules.validate(options, prefix, row)
+        return
+    if 'checked_helpers' in check:
+        prefix = required(prefix, row['statement'] + '\n' + row['proof'])
+        ir.need(check['checked_helpers'] == [r['name'] for r in prefix],
+                'Local helper receipt differs from its required dependencies')
+    expected = ir.render_auxiliary(cpath, plan, step, row['statement'], row['proof'],
+                                   helpers=prefix, validated=True)
+    ir.need(check.get('lean_sha256') == hashlib.sha256(expected.encode()).hexdigest(),
+            'Local helper native receipt differs from its exact source')
+
+
 def validate(cpath, plan, step, rows):
     import ir
     ir.need(isinstance(rows, list), 'Local helpers must be an ordered list')
@@ -60,19 +77,7 @@ def validate(cpath, plan, step, rows):
                 and check.get('auxiliary_valid') is True
                 and not set(check.get('axioms', [])) - {'propext', 'Classical.choice', 'Quot.sound'},
                 'Local helper has no successful native check')
-        if 'module_check' in check:
-            helper_modules.validate(options,rows[:len(available)],row)
-            available.append(name)
-            continue
-        prefix = rows[:len(available)]
-        if 'checked_helpers' in check:
-            prefix = required(prefix, row['statement'] + '\n' + row['proof'])
-            ir.need(check['checked_helpers'] == [r['name'] for r in prefix],
-                    'Local helper receipt differs from its required dependencies')
-        expected = ir.render_auxiliary(cpath, plan, step, row['statement'], row['proof'],
-                                       helpers=prefix, validated=True)
-        ir.need(check.get('lean_sha256') == hashlib.sha256(expected.encode()).hexdigest(),
-                'Local helper native receipt differs from its exact source')
+        _verify_source(cpath, plan, step, options, rows[:len(available)], row)
         available.append(name)
     return rows
 
@@ -100,46 +105,75 @@ def callable_helper(stage, helper):
             'scope':'Checked same-node theorem; available in later checks and the final body.'}
 
 
+def replace_bodies(cpath, plan, step, rows, replacements, check):
+    """Edit a validated registry in declaration order. Publish only a complete result."""
+    import helper_modules, ir
+    names = [row['name'] for row in rows]
+    ir.need(replacements and set(replacements) <= set(names), 'Select an existing same-node helper')
+    for name, body in replacements.items():
+        ir.proof_text(body)
+        references(body, names[:names.index(name)])
+    start = next(i for i, name in enumerate(names) if name in replacements)
+    prefix = rows[:start]
+    options = (helper_modules.context(cpath, plan, step)
+               if any('module_check' in r['check'] for r in rows[start+1:]) else None)
+    first = None
+    for row in rows[start:]:
+        name = row['name']
+        if name not in replacements:
+            try:
+                _verify_source(cpath, plan, step, options, prefix, row)
+            except ir.Invalid:
+                pass  # Renew this receipt against the changed prefix.
+            else:
+                prefix.append(row)
+                continue
+        body = replacements.get(name, row['proof'])
+        result = check(name, row['statement'], body, prefix)
+        if not ir.native_succeeded(result) or not result.get('auxiliary_valid') or not result.get('lean_sha256'):
+            return {**result, 'failed_helper': name}, None
+        helper = append(cpath, plan, step, prefix, row['statement'], body, result)
+        ir.need(helper['name'] == name, 'Helper replacement changed declaration order')
+        prefix.append(helper)
+        if first is None:
+            first = result
+    return first, prefix
+
+
 def check_edit(stage, args, number):
     """Publish a helper edit only after all receipts still bind the resulting registry."""
     import ir
     rows = stage.local_helpers
     replace = args.get('replace')
-    index = len(rows)
-    if replace is not None:
-        names = [row['name'] for row in rows]
-        ir.need(replace in names, 'Select an existing same-node helper')
-        index = names.index(replace)
-        ir.need(args['statement'] == rows[index]['statement'], 'A body repair preserves the helper statement')
-    prefix = list(rows[:index])
     out = stage.logs/'auxiliary-checks'/f'{number:04d}'
 
-    def check(statement, proof, destination):
+    def check(name, statement, proof, prefix):
         import lean_timeout_policy
+        destination = out if name == replace else out/'rechecked'/name
         with lean_timeout_policy.stage_scope(stage):
             result = ir.check_auxiliary(stage.cpath, stage.plan, stage.step, statement, proof,
                                         out=destination, timeout=stage.lean_timeout(), helpers=prefix,
                                         cache=stage.work/'output/compiled-helpers')
         stage.lean_calls += result.get('native_calls', 1)
-        if result.get('auxiliary_valid') and result.get('lean_sha256'):
-            prefix.append(append(stage.cpath, stage.plan, stage.step, prefix, statement, proof, result))
         return result
 
-    result = check(args['statement'], args['proof'], out)
-    if len(prefix) == index:
-        return result, None
-    helper = prefix[-1]
-    for row in rows[index+1:]:
-        try:
-            validate(stage.cpath, stage.plan, stage.step, [*prefix, row])
-        except ir.Invalid:
-            # A compiled module or in-file receipt may bind a changed predecessor.
-            # Keep the original body and renew only receipts which no longer validate.
-            renewed = check(row['statement'], row['proof'], out/'rechecked'/row['name'])
-            if prefix[-1]['name'] != row['name']:
-                return {**renewed, 'failed_helper': row['name']}, None
-        else:
-            prefix.append(row)
+    if replace is None:
+        result = check(None, args['statement'], args['proof'], rows)
+        if not result.get('auxiliary_valid') or not result.get('lean_sha256'):
+            return result, None
+        helper = append(stage.cpath, stage.plan, stage.step, rows, args['statement'], args['proof'], result)
+        prefix = [*rows, helper]
+    else:
+        names = [row['name'] for row in rows]
+        ir.need(replace in names, 'Select an existing same-node helper')
+        index = names.index(replace)
+        ir.need(args['statement'] == rows[index]['statement'], 'A body repair preserves the helper statement')
+        result, prefix = replace_bodies(stage.cpath, stage.plan, stage.step, rows, {replace: args['proof']}, check)
+        if prefix is None:
+            if result['failed_helper'] == replace:
+                del result['failed_helper']
+            return result, None
+        helper = prefix[index]
     from controller_common import write
     write(stage.logs/'local-helpers.json', prefix)
     stage.local_helpers = prefix

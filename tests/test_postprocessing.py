@@ -15,7 +15,7 @@ import pilot_common
 import strategy_bank as bank
 
 from audit_b_fixtures import fixture
-from final_acceptance_fixtures import frozen_case
+from final_acceptance_fixtures import frozen_case, qualified_artifact
 
 
 def export_timeout(limit):
@@ -332,6 +332,8 @@ class PostprocessingTests(unittest.TestCase):
                               library=False,validator=contract)
                     self.addCleanup(stage.release_resources,'USER_CANCELLED')
                     self.assertNotIn('consult_strategy',stage.tool_names)
+                    if isinstance(contract,mapping.MappingContract):
+                        self.assertNotIn('helper_patches',contract.schema['properties'])
                     tools=native_client.thread_parameters(stage)['dynamicTools']
                     self.assertNotIn('consult_strategy',{t['name'] for t in tools})
                     query={'bank':'lean','ids':['ST020']}
@@ -490,6 +492,154 @@ class PostprocessingTests(unittest.TestCase):
             rejected=stage.dispatch('read_assembly_feedback',{'candidate':1,'kind':'assembly_inputs','start':1,'end':250})
             self.assertFalse(rejected['accepted'])
         finally:shutil.rmtree(stage.work)
+
+    def test_helper_patch_changes_export_identity_and_blocks_unchanged_retry(self):
+        stage,value,frozen=self.failed_connection(helpers=True)
+        actual=pilot_common._run_lean
+        exports=[]
+        def controlled(file,work,**options):
+            if file.name.startswith('YuiProof'):
+                exports.append(file.name)
+                return export_timeout(options['timeout'])
+            return actual(file,work,**options)
+        def candidate(body):
+            return dict(value,helper_patches=[dict(step='T001',helper='yui_aux_0003',proof=body)])
+        with patch.object(mapping.workflow,'bound',return_value=frozen), \
+                patch.object(mapping.ir,'check',return_value={'exit_code':0}), \
+                patch.object(mapping.ir,'check_auxiliary',wraps=mapping.ir.check_auxiliary) as helpers, \
+                patch.object(pilot_common,'_run_lean',side_effect=controlled) as native:
+            unchanged=candidate('exact @yui_aux_0001 a b h_M001')
+            blocked=stage.dispatch('check_draft',dict(artifact=unchanged))
+            self.assertIn('Candidate 1 timed out',blocked['error'])
+            native.assert_not_called()
+            edited=candidate('exact @yui_aux_0002 a b h_M001')
+            failed=stage.dispatch('check_artifact',dict(artifact_json=json.dumps(edited)))
+            self.assertFalse(failed['accepted'])
+            self.assertEqual(len(exports),1)
+            count=native.call_count
+            edited['entries']['P']['correspondence']['explanation']='The same target, stated directly.'
+            blocked=stage.dispatch('submit_draft',dict(artifact=edited))
+            self.assertIn('Candidate 3 timed out',blocked['error'])
+            self.assertEqual((helpers.call_count,native.call_count),(1,count))
+            self.assertIsNone(stage.accepted)
+
+    def test_helper_patch_rejections_leave_the_selection_and_allow_a_corrected_submit(self):
+        stage,value,frozen=self.failed_connection(helpers=True)
+        out=stage.validator.out
+        selected=Path(frozen['contract']).parent.parent/'proofs.json'
+        original=selected.read_bytes()
+        edit=dict(step='T001',helper='yui_aux_0003',proof='exact @yui_aux_0002 a b h_M001')
+        def submit(*edits):
+            request=dict(value,helper_patches=list(edits))
+            return stage.dispatch('submit_draft',dict(artifact=request))
+        with patch.object(mapping.workflow,'bound',return_value=frozen), \
+                patch.object(mapping.audit_b,'build',wraps=mapping.audit_b.build) as build:
+            with patch.object(mapping.ir,'check_auxiliary',side_effect=AssertionError('Invalid helper ran Lean')):
+                for changes in [dict(step='T999'),dict(helper='yui_aux_9999'),dict(statement='False'),
+                                dict(name='renamed'),dict(order=2),dict(axioms=[]),dict(proof='sorry'),
+                                dict(proof='axiom hidden : False'),dict(proof='exact yui_aux_0003'),
+                                dict(helper='yui_aux_0001',proof='exact yui_aux_0002')]:
+                    with self.subTest(changes=changes):
+                        self.assertFalse(submit({**edit,**changes})['accepted'])
+                duplicate=submit(edit,dict(edit,proof='exact h_M001'))
+                self.assertIn('Duplicate helper patch',duplicate['error'])
+            for failure in [export_timeout(1200),dict(exit_code=0,cancelled=True,auxiliary_valid=True),
+                            dict(exit_code=None,status='NOT_STARTED'),dict(exit_code=1,status='AXIOM-CHECK-FAILED')]:
+                with self.subTest(failure=failure),patch.object(mapping.ir,'check_auxiliary',return_value=failure):
+                    denied=submit(edit)
+                    self.assertFalse(denied['accepted'])
+                    self.assertIn('T001 yui_aux_0003',denied['error'])
+            check=mapping.ir.check_auxiliary
+            def fail_dependent(*args,**kw):
+                if kw['out'].name=='yui_aux_0003':return export_timeout(1200)
+                return check(*args,**kw)
+            with patch.object(mapping.ir,'check_auxiliary',side_effect=fail_dependent):
+                dependent=submit(dict(edit,helper='yui_aux_0001',proof='exact (h_M001)'))
+                self.assertIn('T001 yui_aux_0003: LEAN_TIMEOUT',dependent['error'])
+            bad=submit(dict(edit,proof='exact True.intro'))
+            self.assertFalse(bad['accepted'])
+            number=stage.validator.attempt
+            page=stage.dispatch('read_assembly_feedback',dict(candidate=number,kind='feedback',start=1,end=50))
+            self.assertIn('T001 yui_aux_0003',page['text'])
+            self.assertIn('True.intro',page['text'])
+            self.assertIn('True.intro',mapping.ir.load(out/'drafts'/f'{number:04d}.json')['helper_patches'][0]['proof'])
+            self.assertFalse((out/'accepted-mapping-path.json').exists())
+            self.assertIsNone(stage.accepted)
+            build.assert_not_called()
+            self.assertEqual(selected.read_bytes(),original)
+            repaired=submit(edit)
+            self.assertTrue(repaired['stage_complete'],repaired)
+            self.assertEqual(repaired['validation']['status'],'AUDIT-B-MECHANICAL-PASSED')
+            self.assertEqual(build.call_count,1)
+            self.assertEqual(selected.read_bytes(),original)
+
+    def test_helper_and_node_patches_share_one_checked_bundle_and_exact_submission(self):
+        stage,value,frozen=self.failed_connection(helpers=True)
+        out=stage.validator.out
+        root=Path(frozen['contract']).parents[2]
+        selected=root/'proof-run/proofs.json'
+        original=selected.read_bytes()
+        value['helper_patches']=[
+            dict(step='T001',helper='yui_aux_0003',proof='exact @yui_aux_0002 a b h_M001'),
+            dict(step='T001',helper='yui_aux_0002',proof='exact @yui_aux_0001 a b h_M001')]
+        value['proof_patches']={'T001':'have revised := @yui_aux_0003 a b h_M001\nexact revised'}
+        raw=json.dumps(value)
+        with patch.object(mapping.workflow,'bound',return_value=frozen), \
+                patch.object(mapping.ir,'check_auxiliary',wraps=mapping.ir.check_auxiliary) as helpers, \
+                patch.object(mapping.audit_b,'build',wraps=mapping.audit_b.build) as build, \
+                patch.object(pilot_common,'_run_lean',wraps=pilot_common._run_lean) as native:
+            trial=stage.dispatch('probe_assembly',dict(candidate=1,step='T001',helper='yui_aux_0003',
+                trial_body=value['helper_patches'][0]['proof']))
+            self.assertTrue(trial['probe_compiled'],trial)
+            self.assertFalse(trial['stage_complete'])
+            helpers.assert_not_called()
+            checked=stage.dispatch('check_draft',dict(artifact=value,timeout_seconds=300))
+            self.assertTrue(checked['accepted'],checked)
+            self.assertFalse(checked['stage_complete'])
+            self.assertIsNone(stage.accepted)
+            self.assertEqual(json.dumps(value),raw)
+            self.assertEqual([c.kwargs['out'].name for c in helpers.call_args_list],
+                             ['yui_aux_0002','yui_aux_0003'])
+            calls=native.call_args_list[1:]  # Exclude the short diagnostic probe.
+            self.assertEqual(calls[-3].args[0].name,'Check.lean')
+            self.assertTrue(calls[-2].args[0].name.startswith('YuiProof'))
+            self.assertEqual(calls[-1].args[0].name,'Audit.lean')
+            self.assertEqual([c.kwargs['timeout'] for c in calls],
+                [mapping.lean_timeout_policy.authorized('native')]*(len(calls)-2)
+                +[300,mapping.lean_timeout_policy.authorized('whole_file')])
+            count=native.call_count
+            submitted=stage.dispatch('submit_artifact',{'artifact_json':raw})
+            self.assertTrue(submitted['stage_complete'],submitted)
+            self.assertTrue(submitted['validation']['reused_exact_native_check'])
+            self.assertEqual((helpers.call_count,build.call_count,native.call_count),(2,1,count))
+            self.assertEqual(stage.accepted,value)
+            self.assertFalse(stage.local_helpers)
+            self.assertFalse((stage.logs/'local-helpers.json').exists())
+            choice=mapping.ir.load(out/'accepted-mapping-path.json')
+            candidate=Path(choice['candidate'])
+            path=Path(mapping.audit_b.bound_inputs(candidate)['proofs'])
+            bundle=mapping.ir.load(path)
+            package=bundle['proofs']['T001']
+            self.assertEqual(package['body'],value['proof_patches']['T001'])
+            self.assertEqual([h['dependencies'] for h in package['helpers']],[[],['yui_aux_0001'],['yui_aux_0002']])
+            self.assertNotIn('helper_patches',mapping.ir.load(candidate/'mapping.json'))
+            self.assertIn('have revised', (candidate/'Proof.lean').read_text())
+            for field in ('proof_patches','helper_patches'):
+                tampered=json.loads(raw)
+                if field=='proof_patches':tampered[field]['T001']='exact h_M001'
+                else:tampered[field][0]['proof']='exact h_M001'
+                qualified_artifact(stage.logs,tampered)
+                with self.assertRaisesRegex(ValueError,'differ from the checked candidate'):
+                    mapping.adopt(out)
+            qualified_artifact(stage.logs,stage.accepted)
+            saved=path.read_bytes()
+            path.write_bytes(original)
+            with self.assertRaisesRegex(ValueError,'stale audit input'):mapping.adopt(out)
+            self.assertFalse((root/'audit-b.initial-pending').exists())
+            path.write_bytes(saved)
+            mapping.adopt(out)
+            self.assertEqual(mapping.ir.load(root/'assembly-proof-patches.json')['patches']['T001'],package)
+            self.assertEqual(selected.read_bytes(),original)
 
     def test_check_then_identical_submit_reuses_only_unchanged_native_evidence(self):
         validator,value,frozen=self.prepared()

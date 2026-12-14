@@ -116,13 +116,19 @@ justify a different limit, pass `timeout_seconds` alongside `artifact` or
 Editing correspondence alone or requesting a value clipped to the same
 effective limit returns the original timeout evidence in this session.
 
-The optional `proof_patches` object maps existing T IDs to replacement internal
-tactic bodies. Registered helpers stay fixed. Patches cannot create a missing
-node or change the contract, plan, E/P or meaning-determining definitions.
-Native-check the complete patched proof bundle.
-Internal auxiliary lemmas may be proved inside those bodies; no new premise is
-allowed. Ordinary local body defects return to their owning authors; global
-proof connection is this author's responsibility.
+For a connection repair, include all intended edits in each check or submission.
+Each candidate starts from the selected proof bundle. The optional
+`proof_patches` object maps existing T IDs to replacement node tactic bodies.
+The optional `helper_patches` list takes one `{step, helper, proof}` object for
+each existing helper you change. Supply only the tactic body after `by`.
+Keep names, statements, declaration order, the frozen contract, plan, E/P
+and definitions fixed.
+
+Helpers are checked in declaration order. Later receipts that no longer match
+are renewed before applying the node body. On failure, read the candidate's
+feedback, correct the edits and resubmit the complete mapping. Audit B checks
+the resulting nodes and the full connected proof. No patch may add a premise
+or replace a missing node.
 
 An actual frozen-interface or source-premise defect pauses for the user; no
 automatic unfreeze/rewrite is authorized. A generator/tool defect is execution engineering; report the concrete

@@ -19,6 +19,7 @@ import artifact_protocol as protocol
 import audit_b
 import helper_modules
 import lean_timeout_policy
+import local_helpers
 import workflow
 import concurrency
 from execution_state import current
@@ -89,8 +90,12 @@ standalone compilation and endpoint type/kernel-closure feedback. Passing it
 is not the independent semantic Audit B. Preserve and repair your own mapping
 and assembly candidates after actual feedback.
 Optional proof_patches maps existing T IDs to replacement internal tactic bodies.
-Prove helpers inside those bodies as needed; do not change E/P, the frozen plan,
-definitions determining their meaning, or replace a missing producer by a premise.
+To repair existing helpers, include only the ones you change in helper_patches.
+List each {step, helper, proof} once, with the tactic body after `by` in proof.
+Each candidate starts from the selected proof bundle. Include all intended
+edits together. Helpers are checked in declaration order before the node body.
+Preserve E/P, definitions, the frozen plan and all helper declarations.
+Never replace a missing producer by a premise.
 '''
 
 
@@ -135,6 +140,8 @@ def prepare(directory,out):
 class MappingContract:
     def __init__(self,out):
         self.out=Path(out).resolve();self.attempt=0;self.checked={}
+        self.stage=None
+        self.checked_helpers={}
         self.timeouts={}
         initial=self.out/'inputs/initial-feedback.json'
         self.initial=None
@@ -173,7 +180,50 @@ class MappingContract:
         shape=audit_b.mapping_schema(c,ir.load(directory/'audit-b/source-inventory.json'))
         steps=ir.load(selected/'inputs/plan.json')['steps']
         shape['properties']['proof_patches']=protocol.obj({s['id']:protocol.TEXT for s in steps},required=[])
+        if self.stage is None or self.stage.connection_author:
+            shape['properties']['helper_patches']=protocol.array(protocol.obj(
+                {'step':protocol.TEXT,'helper':protocol.TEXT,'proof':protocol.TEXT}))
         return shape
+
+    def edited_helpers(self,cpath,plan,sid,rows,edits):
+        # A mapping-only correction or an identical submit needs no second helper run.
+        original={row['name']:row['proof'] for row in rows}
+        edits={name:body for name,body in edits.items() if original.get(name)!=body}
+        if not edits:return rows
+        key=local_helpers.digest([rows,edits])
+        cached=self.checked_helpers.get(sid)
+        if cached and cached[0]==key:
+            return cached[1]
+        out=self.out/'helper-checks'/f'{self.attempt:04d}'/sid
+        def check(name,statement,proof,prefix):
+            result=ir.check_auxiliary(cpath,plan,sid,statement,proof,helpers=prefix,out=out/name,
+                                      cache=self.stage.work/'output/compiled-helpers' if self.stage else None)
+            if self.stage:
+                self.stage.lean_calls+=result.get('native_calls',1)
+            return result
+        result,revised=local_helpers.replace_bodies(cpath,plan,sid,rows,edits,check)
+        if revised is None:
+            reason=result.get('error_kind') or result.get('status') or (
+                'CANCELLED' if result.get('cancelled') else 'Lean check failed')
+            raise ValueError(f"{sid} {result['failed_helper']}: {reason}\n"+ir.compiler_feedback(result,4000))
+        self.checked_helpers[sid]=(key,revised)
+        return revised
+
+    def apply_patches(self,cpath,plan,proofs,submission):
+        bodies=submission.get('proof_patches',{})
+        helpers={}
+        for patch in submission.get('helper_patches',[]):
+            sid,name=patch['step'],patch['helper']
+            edits=helpers.setdefault(sid,{})
+            ir.need(name not in edits,f'Duplicate helper patch: {sid} {name}')
+            edits[name]=patch['proof']
+        targets=bodies.keys() | helpers.keys()
+        ir.need(targets<=proofs.keys(),'Connection repair cannot create a missing node or change its interface')
+        for sid in sorted(targets):
+            rows,body=local_helpers.unpack(cpath,plan,sid,proofs[sid])
+            if sid in helpers:
+                rows=self.edited_helpers(cpath,plan,sid,rows,helpers[sid])
+            proofs[sid]=local_helpers.package(cpath,plan,sid,bodies.get(sid,body),rows)
 
     def __call__(self,value):
         authority=ir.load(self.out/'authority.json');directory=Path(authority['workflow'])
@@ -185,23 +235,14 @@ class MappingContract:
         write(self.out/'drafts'/f'{self.attempt:04d}.json',value)
         try:
             protocol.validate(value,self.schema)
-            patches=value.get('proof_patches',{})
-            value={k:v for k,v in value.items() if k!='proof_patches'}
-            ir.need(isinstance(patches,dict),'Internal proof patches must be an object')
-            patches=dict(patches)
-            bundle=ir.load(selected/'proofs.json')
-            ir.need(set(patches)<=set(bundle['proofs']),'Connection repair cannot create a missing node or change its interface')
-            import local_helpers
-            for sid,body in list(patches.items()):
-                ir.proof_text(body)
-                existing=bundle['proofs'][sid]
-                if isinstance(existing,dict):
-                    patches[sid]=local_helpers.package(cpath,ir.load(ppath),sid,body,existing['helpers'])
-            bundle['proofs'].update(patches)
+            submission=value
+            value={k:v for k,v in submission.items() if k not in ('proof_patches','helper_patches')}
             if value.get('source_inventory_sha256')!=ir.digest(directory/'audit-b/source-inventory.json'):
                 raise ValueError('Map the exact original inventory')
             audit_b.validate_mapping(c,inventory,value)
-            key=hashlib.sha256(json.dumps([value,patches,bundle],sort_keys=True,ensure_ascii=False).encode()).hexdigest()
+            bundle=ir.load(selected/'proofs.json')
+            self.apply_patches(cpath,ir.load(ppath),bundle['proofs'],submission)
+            key=local_helpers.digest([value,bundle])
             cached=self.checked.get(key)
             if cached:
                 old=Path(cached['candidate']);audit_b.bound_inputs(old)
@@ -235,8 +276,13 @@ class MappingContract:
         write(self.out/'feedback'/f'{self.attempt:04d}.json',{'candidate':self.attempt,'native_candidate':str(candidate),'result':result})
         write(self.out/'accepted-mapping-path.json',{'candidate':str(candidate),'mapping':bind(candidate/'mapping.json'),
             'status':'PROOF_INTEGRITY_CHECKED_FINAL_INTERFACE_GATE_REQUIRED',
-            'proof_patches':patches})
+            'submission_sha256':submission_digest(submission,candidate)})
         return result
+
+
+def submission_digest(submission,candidate):
+    # The mechanical receipt binds the manifest, including the exact compiled proof bundle.
+    return local_helpers.digest([submission,bind(candidate/'mechanical.json')])
 
 
 def diagnostics(candidate):
@@ -271,7 +317,6 @@ def local_timings(proofs, checks):
 
 def probe_source(manifest, proofs, step, helper=None, trial_body=None):
     """Render one local target without changing the candidate's registered proofs."""
-    import local_helpers
     ir.need(step in proofs,'Select an existing step in this candidate')
     cp=Path(manifest['contract']);plan=ir.load(manifest['plan'])
     proof=proofs[step]
@@ -301,9 +346,11 @@ class AssemblyStage(ArtifactStage):
     @property
     def connection_author(self):
         # ArtifactStage registers optional tools during its own initialization.
-        return self.artifact_phase=='audit-b-assembly' and isinstance(self.validator,MappingContract)
+        return self.arm=='yui' and self.artifact_phase=='audit-b-assembly' and isinstance(self.validator,MappingContract)
 
     def __init__(self,*args,**kwargs):
+        if isinstance(kwargs.get('validator'),MappingContract):
+            kwargs['validator'].stage=self
         super().__init__(*args,**kwargs)
         kinds=['mapping','feedback',*self.FILES]
         if self.connection_author:
@@ -426,19 +473,27 @@ def run(out,timeout=None,budget=None):
 
 
 def adopt(out):
+    from final_acceptance import proof_integrity
     out=Path(out).resolve();result=ir.load(out/'stage/result.json')
     if result.get('status')!='ACCEPTED' or not __import__('execution_health').record_qualification(result)['submitted_record_qualified']:
         raise ValueError('Actual submitted, exposure-qualified mapping required')
     choice=ir.load(out/'accepted-mapping-path.json');candidate=Path(choice['candidate'])
-    actual=ir.load(out/'stage/accepted.json');actual.pop('proof_patches',None)
+    actual=ir.load(out/'stage/accepted.json')
+    ir.need(choice['submission_sha256']==submission_digest(actual,candidate),
+            'Submitted mapping or proof patches differ from the checked candidate')
+    manifest,_,_=proof_integrity(candidate)
+    targets=set(actual.pop('proof_patches',{})) | {p['step'] for p in actual.pop('helper_patches',[])}
     if actual!=ir.load(candidate/'mapping.json'):raise ValueError('Candidate differs from actual final mapping')
+    if targets:
+        proofs=ir.load(manifest['proofs'])['proofs']
+        patches={sid:proofs[sid] for sid in sorted(targets)}
     directory=Path(ir.load(out/'authority.json')['workflow']);workflow.bound(directory)
     if (directory/'audit-b.initial-pending').exists():raise ValueError('Preserve prior adopted audit; use a new workflow')
     (directory/'audit-b').rename(directory/'audit-b.initial-pending')
     shutil.copytree(candidate,directory/'audit-b',ignore=lambda parent,names:
                     {'resources'} if Path(parent).name=='native-workspaces' else set())
-    if choice.get('proof_patches'):
-        write(directory/'assembly-proof-patches.json',{'patches':choice['proof_patches'],
+    if targets:
+        write(directory/'assembly-proof-patches.json',{'patches':patches,
             'actual_author_submission':bind(out/'stage/accepted.json'),'compiled_proof':bind(directory/'audit-b/Proof.lean')})
     audit_b.bound_inputs(directory/'audit-b')
     return {'status':'ACTUAL_BUILD_READY_FOR_FRESH_SEMANTIC_AUDIT','audit':str(directory/'audit-b')}
