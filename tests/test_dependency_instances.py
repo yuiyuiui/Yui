@@ -5,6 +5,7 @@ import tempfile
 import unittest
 
 import harness_support
+import dependency_instances
 import ir
 import scheduler
 import local_helpers
@@ -58,6 +59,45 @@ class DependencyInstanceTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             scheduler.prove_graph(self.path,self.plan,lambda *a:called.append(a))
         self.assertEqual(called,[])
+
+    def test_missing_use_argument_blocks_dispatch_until_repaired(self):
+        use = self.plan['steps'][1]['input_instances']['T001'][0]['uses'][0]
+        use['args'] = ['Rn missingN']
+        called = []
+        with self.assertRaises(ir.Invalid) as failure:
+            scheduler.prove_graph(self.path, self.plan, lambda *args: called.append(args))
+        self.assertEqual(called, [])
+        self.assertIn('T002 <- T001 (h_T001, use 1)', str(failure.exception))
+
+        use['args'] = ['Rn n']
+        checked = ir.check(self.path, self.plan, types_only=True)
+        self.assertEqual(checked['exit_code'], 0, ir.compiler_feedback(checked))
+        self.assertEqual(checked['failed_input_uses'], [])
+
+    def test_failed_uses_order_and_deduplicate_plain_and_tagged_errors(self):
+        labels = ['T113 <- T014 (h_T014, use 1)', 'T113 <- T014 (h_T014, use 2)',
+                  'T113 <- T236 (h_T236, use 1)', 'T113 <- T236 (h_T236, use 2)']
+        source = ''.join(f'-- YUI-USE {label}\nterm\n-- YUI-END-USE\n' for label in labels)
+        output = ('/tmp/test run/output/Check.lean:11:8: error(lean.invalidField): invalid field\n'
+                  'Check.lean:2:1: error: type mismatch\n'
+                  'output/Check.lean:8:3: error(lean.invalidField): invalid field\n'
+                  'Check.lean:8:9: error(lean.invalidField): invalid field\n'
+                  'Check.lean:5:3: error(lean.synthInstanceFailed): failed to synthesize\n')
+        self.assertEqual(dependency_instances.failed_uses(source, output), labels)
+
+    def test_failed_uses_ignore_other_files_severities_and_unmarked_errors(self):
+        source = 'before\n-- YUI-USE T002 <- T001 (h_T001, use 1)\nterm\n-- YUI-END-USE\nafter\n'
+        output = ('Check.lean:1:1: error: before\n'
+                  'Check.lean:5:1: error(lean.unknownIdentifier): after\n'
+                  'Check.lean:3:1: warning: unused variable\n'
+                  'Check.lean:3:1: warning(lean.unusedVariables): unused variable\n'
+                  'Check.lean:3:1: info: inferred type\n'
+                  'Check.lean:3:1: warning: quoted /tmp/Check.lean:3:1: error: example\n'
+                  'Other.lean:1:2: info: /tmp/Check.lean:3:1: error(lean.invalidField): example\n'
+                  'OtherCheck.lean:3:1: error: wrong file\n'
+                  '/tmp/other/OtherCheck.lean:3:1: error(lean.invalidField): wrong file\n'
+                  '/tmp/other/Check.lean.bak:3:1: error: wrong extension\n')
+        self.assertEqual(dependency_instances.failed_uses(source, output), [])
 
     def test_implicit_polymorphic_producer_requires_use_before_dispatch(self):
         prod,consumer=self.plan['steps']

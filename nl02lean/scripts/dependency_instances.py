@@ -268,7 +268,10 @@ def connectors(c, nodes, order, terminal, *, preflight):
 
 def failed_uses(source, output):
     """Map Lean's actual error lines to the generated application, without parsing its mathematics."""
-    failed_lines = {int(n) for n in re.findall(r'Check\.lean:(\d+):\d+: error:', output)}
+    from proof_edits import LINE
+    # A warning or info message can quote a full Check.lean error after its own header.
+    failed_lines = {int(match.group(1)) for match in LINE.finditer(output)
+                    if ': ' not in output[match.start():match.start(1)]}
     labels = []
     current = None
     for number,line in enumerate(source.splitlines(),1):
