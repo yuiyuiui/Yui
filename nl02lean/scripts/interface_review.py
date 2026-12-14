@@ -46,6 +46,10 @@ order/index types, coercions and overloaded
 notation in this pinned version. Do not infer a property from a symbol's
 appearance or from a remembered API. Check that no domain was made vacuous and
 no source property was silently strengthened or weakened by a definition.
+When a shared predicate's meaning depends on grouping or quantifier scope,
+compare Lean's interpretation at a representative use with the source.
+Check the relevant binder domains and which hypotheses govern each
+direction of an equivalence.
 Check each source paragraph, source output and exact
 direct input boundary through implementation-only helpers. The plan must follow
 the accepted source argument, not silently research a new proof or introduce a stronger

@@ -71,6 +71,9 @@ environment is freely available without registration. Prefer direct library use
 to M premise ports; omit M roots unless an intermediate port is useful. Choose a
 coherent Lean representation preserving domains, assumptions, quantifiers and
 the full target. Definitions cannot hide unproved results or stronger assumptions.
+Where scope matters in a shared predicate, make quantifier domains and
+grouping explicit. If P and Q guard both directions of an equivalence,
+write P → Q → (R ↔ S).
 Inspect the actual pinned declarations and the meanings of order/index and
 capability parameters, including overloaded notation and coercions. Explain
 their source meaning rather than relying on remembered symbol conventions.
