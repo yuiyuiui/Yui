@@ -33,6 +33,13 @@ and expected types when a boundary needs checking. Use levels: [] to check calls
 on an ordinary premise in its existing type. Use explicit levels in declaration
 order when selecting an instance of a universe-polymorphic producer. An ordinary
 use check keeps the original premise and proof handoff.
+
+For critical calls, obtain existing witnesses and premises from the consumer's
+hypotheses and direct inputs. When calls require the same object, use the same
+witness or justify the identification. If an ancestor's witness is missing,
+pass it through a direct dependency's output within the original source boundary.
+Temporary parameters may represent local constructions, estimates or bridges
+assigned to the consumer. Leave their proofs to the local worker.
 """
 USE_PARSER = '''
 open Lean Elab Term
