@@ -260,6 +260,12 @@ Read packet.json and the shared mathematical acceptance section. Conditional
 inputs are premises: do not re-prove input N producers or re-audit source papers.
 Only actual input statements, supplied definitions, earlier in-scope local facts
 and positively reviewed routine mathematical background may justify this R.
+
+For each critical use of an internal result N, substitute the actual objects
+into its hypotheses. Check which facts in this packet establish each material
+condition at that step. Could those facts hold while the condition fails?
+For example, a bound on a projected vector need not bound the original vector.
+
 Check the complete implication: objects/domains, exact exported conclusion,
 material assumptions and limiting operations, local scopes/witnesses and actual
 source applications. Do not borrow another R body, an absent project result,
