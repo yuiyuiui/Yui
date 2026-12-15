@@ -13,6 +13,7 @@ import execution_state
 import fault_control
 import ir
 import jobs
+import project_config
 import queue_controller
 import target_selection
 
@@ -285,13 +286,39 @@ class BasisCaseBatchTests(unittest.TestCase):
             self.assertTrue((root/'delivery/nl0/audit-a.json').is_file())
             self.assertEqual(delivery.verify(root/'delivery')['scope'],'UNCONDITIONAL_LEAN')
 
+    def test_multistep_graph_goes_directly_from_audit_to_translation_by_default(self):
+        with tempfile.TemporaryDirectory() as raw:
+            base=Path(raw).resolve();problem=base/'proof.md';problem.write_text(TARGET)
+            job=jobs.prepare(problem,track='full',profiles=harness_support.PROFILES,output=base/'run',
+                             max_concurrency=1,time_budget_seconds=180)
+            # Changing the project after preparation must not change this run.
+            config=ir.load(base/project_config.NAME)
+            config['lean']['refine_audited_graph']=True
+            ir.write(base/project_config.NAME,config)
+            [(root,result)]=self.batch(base,['direct-refinement'],[job])
+            self.assertEqual(result['status'],'WORKFLOW-PASSED',result)
+            self.assertFalse(list((root/'nl0').glob('refine-*')))
+            self.assertFalse(list((root/'handoffs').glob('audited-coarse-*')))
+            selection=ir.load(root/'global-selection.json')
+            outline=ir.load(ir.load(selection['path'])['outline']['path'])
+            self.assertEqual(len(outline['inferences']['R002']['steps']),2)
+            receipt=ir.load(root/'handoffs/audited-nl0.json')
+            self.assertEqual(receipt['global'],selection)
+            authority={k:v['path'] for k,v in receipt['files'].items()}
+            self.assertEqual(set(ir.load(authority['audit_a'])['inference_reviews']),{'R001','R002'})
+            interface=root/'nl0-to-lean/0001/interface'
+            self.assertEqual(ir.load(interface/'authority.json')['source_authority'],authority)
+            self.assertEqual(set(ir.load(interface/'inputs/source-map.json')['direct_boundaries']),{'R001','R002'})
+
     def test_refinement_gap_resumes_the_original_turn_and_requires_audit_of_the_cut(self):
         from controller_common import bind
         import source_preparation
         with tempfile.TemporaryDirectory() as raw:
             base=Path(raw).resolve();problem=base/'proof.md';problem.write_text(TARGET)
+            config=ir.load(project_config.template())
+            config['lean']['refine_audited_graph']=True
             job=jobs.prepare(problem,track='full',profiles=harness_support.PROFILES,output=base/'run',
-                             max_concurrency=1,time_budget_seconds=150,stop_after='nl0')
+                             max_concurrency=1,time_budget_seconds=150,stop_after='nl0',configuration=config)
             [(root,result)]=self.batch(base,['direct-refinement+refinement-gap'],[job])
             self.assertEqual(result['status'],'CANCELLED',result)  # Fixture stops at the audited NL0 checkpoint.
             [stage]=(root/'nl0').glob('refine-*/stage')

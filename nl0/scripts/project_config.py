@@ -92,6 +92,13 @@ def lean_process_limit(lean):
     return value
 
 
+def refine_audited_graph(lean):
+    value = lean.get('refine_audited_graph', False)
+    if type(value) is not bool:
+        raise ValueError('lean.refine_audited_graph must be a boolean')
+    return value
+
+
 def validate(config):
     import concurrency
     from runtime_config import time_limit, validate_profile
@@ -122,9 +129,10 @@ def validate(config):
         if limits.get(initial) is not None and limits[cap] is not None and limits[initial] > limits[cap]:
             raise ValueError(f'{initial} cannot exceed {cap}')
     beats = config['lean'].get('max_heartbeats')
-    if set(config['lean']) - {'max_heartbeats','max_processes'} or type(beats) is not int or beats <= 0:
+    if set(config['lean']) - {'max_heartbeats','max_processes','refine_audited_graph'} or type(beats) is not int or beats <= 0:
         raise ValueError('lean.max_heartbeats must be a positive integer')
     lean_process_limit(config['lean'])
+    refine_audited_graph(config['lean'])
     policy = config['owner_observation']
     interval = policy.get('interval_seconds')
     default_policy = factory['owner_observation']
@@ -184,6 +192,7 @@ def open_project(directory, *, profiles=None, model_overrides=None, workers=None
 def effective(config, profiles, workers, seconds):
     result = deepcopy(config)
     result['lean']['max_processes'] = lean_process_limit(config['lean'])
+    result['lean']['refine_audited_graph'] = refine_audited_graph(config['lean'])
     set_groups(result, profiles)
     result['max_concurrency'] = workers
     result['timeouts']['case_seconds'] = seconds

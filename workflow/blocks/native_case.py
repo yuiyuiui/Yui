@@ -9,6 +9,7 @@ import basis
 import frozen_graph
 import graph_repair
 import jobs
+import project_config
 from controller_common import bind, verify_bindings, write
 from execution_health import StageFailure
 
@@ -259,8 +260,10 @@ class Case:
                 selected=source_preparation.read_source(**authority)[0]
                 frozen_graph.check_assignment(frozen,selected[2],selected[1])
                 if self.job['track']!='nl0':
-                    latest,authority=self.refine_audited(data,authority,selected)
-                    data={**data,'global':latest}
+                    config=json.loads(project_config.for_run(self.job).read_bytes())
+                    if project_config.refine_audited_graph(config.get('lean',{})):
+                        latest,authority=self.refine_audited(data,authority,selected)
+                        data={**data,'global':latest}
                 receipt={'global':data['global'],'files':{k:bind(v) for k,v in authority.items() if v is not None}}
                 binding=self.save('audited-nl0',receipt)
                 return routes.outcome('reviewed',{**common,'global':data['global'],'authority':binding})

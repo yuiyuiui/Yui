@@ -70,6 +70,20 @@ detached workers and supported recovery use the run's bound settings. A bounded
 continuation records the time remaining before the original deadline.
 The setup command separately records tool, environment and authentication locations.
 
+Full Lean runs seal the graph accepted by Audit A and translate it directly
+by default. To request an extra pass over flagged inferences, set
+`"refine_audited_graph": true` in the project's `lean` object before preparation.
+Only this optional pass uses the post-audit splitting instructions in
+[`nl0-format.md`](nl0-format.md). Each split preserves the original boundary.
+Audit A must cover the revised graph before sealing it. Pure NL0 skips this pass.
+
+The field accepts JSON booleans only. New preparations use `false` when it is
+absent and leave existing project files intact. Prepared runs keep their own
+runtime and settings. `continue-graph` inherits the predecessor's frozen value
+and defaults to `false` if absent. Resuming at a checkpoint keeps the selected
+revision. `resume --repair-assembly` reuses the frozen graph and completed
+local proofs without reopening NL0.
+
 Formal tracks also use [per-run Lean/Mathlib selection](lean-environments.md).
 Discover and verify local pairs, preserve explicit user paths/versions and ask
 once when the choice is missing, incompatible or ambiguous. Pure NL0 needs no

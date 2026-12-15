@@ -7,7 +7,7 @@ description: Route frozen Yui proof requests through natural-language review, co
 
 Give the Yui operator a proof, its complete target and one of three goals. Use `nl0/scripts/yui.py run` from the parent Yui installation. The `audit` entry ends after independent natural-language Audit A. The `conditional` entry continues to checked Lean assembly and Audit B. The `unconditional` entry additionally prepares the foundation registry before local authoring and checks actual discharge at the end. A residual theorem requires an explicit user decision. Each exit in [the definition](workflow.json) identifies the scope actually achieved.
 
-The unconditional entry freezes the reviewed foundations and supplies a structured route seed. Both entries select a provisional NL0 outline. The local author writes its proofs, then extracts fine nodes from the actual derivations. A located defect in the outside assignment goes back to the NL0 global author, who can publish a replacement under the same foundations. Independent Audit A seals the completed fine graph for delivery or Lean. The native case adapter invokes the mathematical workers and checkers in the pinned Yui runtime. Their prompts, native check policies, compatible cached libraries and recovery histories remain with those workers.
+The unconditional entry freezes the reviewed foundations and supplies a structured route seed. Both routes select a provisional NL0 outline. The local author writes its proofs. A located defect in the outside assignment goes back to the NL0 global author, who can publish a replacement under the same foundations. Independent Audit A reviews the complete written graph. By default the workflow seals that accepted graph for delivery or Lean translation. The native case adapter invokes the mathematical workers and checkers in the pinned Yui runtime. Their prompts, native check policies, compatible cached libraries and recovery histories remain with those workers.
 
 Before any new foundation proof bodies, the basis author saves and selects the
 complete natural-language source-to-target route using the existing preparation
@@ -32,11 +32,12 @@ inspection artifact is retained; compiler records reference its exact bytes.
 
 The local author can read the assigned scope with `read_author_packet` before
 writing the proof. `check_draft` saves local body batches and checks the whole
-proof when they are complete. The same tool extracts independently provable
-nodes inside a checked block. The detailed handoff binds the assigned outline
-and the completed graph. The Audit A receiver selects that fine graph before
-starting review. The local author inspects both ends of each new interface in
-the existing author checks. `report_graph_issue` hands back a batch of outside
+proof when they are complete. In full Lean runs, the optional refinement
+steps in `nl0-format.md` apply only when the frozen `lean.refine_audited_graph`
+is `true`. After Audit A, the author can then extract private nodes inside
+flagged blocks and inspect both ends of each new interface. The original
+assignment stays current until Audit A covers the revision, with unchanged
+eligible reviews reused. `report_graph_issue` hands back a batch of outside
 blockers with saved compatible bodies. A true mathematical obstacle keeps its
 own outcome. A protected foundation defect uses `report_basis_defect`.
 Independent Audit A reviews the completed proof in its selected context. An

@@ -18,6 +18,7 @@ import execution_state
 import graph_continuation
 import jobs
 import local_config
+import project_config
 import runtime_config
 import setup_checks
 import target_selection
@@ -50,9 +51,14 @@ class GraphContinuationTests(unittest.TestCase):
         specification = library(external)
         material = external/'source/FixtureLib/Leaf.lean'
         with local_config.use(old_ready):
+            config = project_config.open_project(cls.root, profiles=support.PROFILES)
+            config['lean']['refine_audited_graph'] = True
+            write(cls.root/project_config.NAME, config)
             cls.old_job = jobs.prepare(proof,track='full',formalization='unconditional',profiles=support.PROFILES,
                 target=target_selection.resolve(proof,requested=TARGET),materials=[material],
                 lean_libraries=[specification],output=cls.old,max_concurrency=1,time_budget_seconds=1800)
+        config['lean']['refine_audited_graph'] = False
+        write(cls.root/project_config.NAME, config)
         result = cls.run_case(cls.old, stop=True)
         state = json.loads((cls.old/'protocol/work/state.json').read_text())
         if not (result.returncode==1 and state['node']=='nl0-local/revise-graph'):
@@ -179,6 +185,9 @@ class GraphContinuationTests(unittest.TestCase):
         self.assertEqual(result.returncode,0,result.stdout+result.stderr)
         new = json.loads((out/'job.json').read_text())
         checkpoint = graph_continuation.descriptor(new)
+        for job in (self.old_job, new):
+            frozen = json.loads(project_config.for_run(job).read_bytes())
+            self.assertIs(frozen['lean']['refine_audited_graph'], True)
         selected=Path(checkpoint['global']['path'])
         self.assertEqual(selected.parents[2].name,'0001-edges')
         graph=json.loads(Path(json.loads(selected.read_text())['graph']['path']).read_text())

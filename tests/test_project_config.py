@@ -36,6 +36,26 @@ class ProjectConfigTests(unittest.TestCase):
         self.assertEqual(Path(receipt['path']),path/project_config.NAME)
         return path,receipt['configuration']
 
+    def test_audited_graph_refinement_is_optional_boolean_and_frozen(self):
+        path,config=self.project('refinement')
+        file=path/project_config.NAME
+        lean=config['lean']
+        self.assertIs(lean.pop('refine_audited_graph'),False)
+        for enabled in (None,True,False):
+            if enabled is not None:
+                lean['refine_audited_graph']=enabled
+            original=json.dumps(config,indent=4)
+            file.write_text(original)
+            result=self.invoke('prepare',path/'proof.md','--track','nl0','--target','Every n equals itself.')
+            job=json.loads((Path(result['runs'][0])/'job.json').read_bytes())
+            frozen=json.loads(project_config.for_run(job).read_bytes())
+            self.assertIs(frozen['lean']['refine_audited_graph'],enabled is True)
+            self.assertEqual(file.read_text(),original)
+        for value in (0,1,-1,0.0,1.0,'true','false',None,[],{}):
+            lean['refine_audited_graph']=value
+            with self.subTest(value=value),self.assertRaisesRegex(ValueError,'lean.refine_audited_graph'):
+                project_config.validate(config)
+
     def test_lean_process_limit_is_positive_and_frozen_without_rewriting_old_projects(self):
         path,config=self.project('lean-processes')
         self.assertEqual(config['lean'].pop('max_processes'),5)
