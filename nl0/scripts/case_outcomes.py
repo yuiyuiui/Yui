@@ -77,7 +77,7 @@ def terminal(root, outcome):
         try:
             root=Path(root)
             job=json.loads((root/'job.json').read_text()) if (root/'job.json').is_file() else {}
-            recovery=job.get('resume',{}).get('mode')=='basis-final-closure'
+            recovery=job.get('resume',{}).get('mode') in {'basis-final-closure','proof-assembly'}
             if job.get('workflow_protocol') or recovery:
                 import delivery
                 if outcome.get('delivery')!=str(root/'delivery'):return False

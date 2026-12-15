@@ -152,8 +152,8 @@ def prepare(problem, *, track, profiles, max_concurrency=None, policy='normal',
         root = Path(output).expanduser().absolute() if output else problem.parent/OUTPUT_DIRECTORY/run_id
         if root.exists() or root.is_symlink() or root.resolve().is_relative_to(CORE):
             raise ValueError('Use a new run directory outside the installed skill')
-        if graph_checkpoint and root.resolve().is_relative_to(prior_root):
-            raise ValueError('Graph continuation output must be outside the original run')
+        if (graph_checkpoint or (resume or {}).get('mode')=='proof-assembly') and root.resolve().is_relative_to(prior_root):
+            raise ValueError('Continuation output must be outside the original run')
         original_paths=([Path(row['original']['path']) for row in prior['documents']] if prior_run else [problem,*extra])
         if any(p.is_relative_to(root.resolve()) for p in original_paths):
             raise ValueError('A run may not contain/overwrite its original input documents')
@@ -405,6 +405,8 @@ def _validate(job, *, verify_runtime=True, verify_host=True):
             from native_cleanup_recovery import validate_descriptor
         elif job['resume'].get('mode')=='native-proof-io':
             from proof_io_recovery import validate_descriptor
+        elif job['resume'].get('mode')=='proof-assembly':
+            from assembly_recovery import validate_descriptor
         elif job['resume'].get('mode')=='basis-final-closure':
             from basis_closure_recovery import validate_descriptor
         elif job['resume'].get('mode')=='basis-revision':

@@ -147,6 +147,11 @@ in fresh isolated contexts. It never fabricates a missing queue/result receipt,
 overrides a protected/source diagnostic, or silently edits a frozen runtime.
 See [I/O interruption recovery](nl0/references/operation.md#exited-proof-queue-after-enospc).
 
+Use [`--repair-assembly`](nl0/references/operation.md#cancelled-assembly)
+only for a cancelled, exited original full/unconditional run with an explicitly
+selected complete local round. Rebuild the connection under Audit B in a fresh
+run, then close and verify delivery. Preserve the prior run and its costs.
+
 After verified software repair, the explicit `--repair-basis-closure` route
 repeats only final native closure from accepted basis and Audit B artifacts.
 It requires an unlimited normal unconditional job, explicit cancellation and

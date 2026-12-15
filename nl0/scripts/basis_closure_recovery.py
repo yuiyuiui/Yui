@@ -91,11 +91,18 @@ def prepare(previous):
 
 
 def run(job, progress):
+    import jobs
+    jobs.validate(job)
+    directory=Path(job['resume']['workflow'])
+    return close_and_deliver(job,progress,directory,ir.load(directory/'report.json'))
+
+
+def close_and_deliver(job, progress, directory, intermediate):
+    """Close an accepted workflow and publish a new, independently readable delivery."""
     import b2lean
     import jobs
     import workflow
-    jobs.validate(job)
-    directory=Path(job['resume']['workflow']);root=Path(job['root'])
+    root=Path(job['root'])
     frozen=workflow.bound(directory)
     # Retain the prepared context for ordinary ownership, readback and possible
     # further final-only continuation; never re-run basis authoring.
@@ -104,18 +111,24 @@ def run(job, progress):
     active=root/'active-inputs';active.mkdir()
     write(active/basis.CONTEXT,frozen['basis_context']);manifest(active)
     write(root/'basis-selection.json',{'context':bind(active/basis.CONTEXT),'inputs':bind(active/'inputs.json')})
-    progress(job['case'],'BASIS_FINAL_CLOSURE',workflow=str(directory),new_proof_or_semantic_model_calls=False,
-             timeout_diagnosis_on_native_timeout=False)
-    # Check the job again immediately before publication, including the old
-    # failure, authority bindings and confirmed process exits.
-    result=b2lean.finish(directory,root/'b2lean',context=frozen['basis_context'],
-        intermediate=ir.load(directory/'report.json'),before_publish=lambda:jobs.validate(job))
-    provenance={'version':VERSION,'prior_run':job['resume']['prior_run'],
+    result=intermediate
+    if intermediate['status']!='DIFFERENT_RESULT_DELIVERED':
+        progress(job['case'],'BASIS_FINAL_CLOSURE',workflow=str(directory),new_proof_or_semantic_model_calls=False,
+                 timeout_diagnosis_on_native_timeout=False)
+        result=b2lean.finish(directory,root/'b2lean',context=frozen['basis_context'],
+            intermediate=intermediate,before_publish=lambda:jobs.validate(job))
+    else:
+        jobs.validate(job)
+    version=job['resume']['version']
+    provenance={'version':version,'prior_run':job['resume']['prior_run'],
         'prior_case_result':bind(Path(job['resume']['prior_run'])/'case-result.json'),
-        'job':bind(root/'job.json'),'new_model_calls':result.get('timeout_diagnostic_model_called',False),
-        'prior_costs_preserved':True}
+        'job':bind(root/'job.json'),'prior_costs_preserved':True}
+    if version==VERSION:
+        provenance['new_model_calls']=result.get('timeout_diagnostic_model_called',False)
+    else:
+        provenance['prior_proof_run']=job['resume']['prior_proof_run']
     provenance['prior_observed_usage']=ir.load(Path(job['resume']['prior_run'])/'case-result.json')['result'].get('usage',{'status':'UNKNOWN'})
-    write(root/'closure-recovery.json',provenance)
+    write(root/('closure-recovery.json' if version==VERSION else 'assembly-recovery.json'),provenance)
     write(root/'source-selection.json',frozen['authority'])
     prior_global=Path(job['resume']['prior_run'])/'global-selection.json'
     if prior_global.is_file():

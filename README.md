@@ -85,6 +85,13 @@ final checks.
 session. This cross-carrier entry covers local author returns with closed
 foundations before Audit A.
 
+If all local proofs finished and the run was cancelled during assembly or connection repair, [resume assembly](nl0/references/operation.md#cancelled-assembly) in a fresh run. Audit B and final closure still apply.
+
+```sh
+.venv/bin/python -B nl0/scripts/yui.py resume OLD_RUN --repair-assembly --prepare-only
+.venv/bin/python -B nl0/scripts/yui.py execute NEW_RUN --detach
+```
+
 If a controller fault interrupted only the final discharge, Yui can reuse the checked foundations and Audit B after the fault has been fixed. For an explicitly cancelled, exited, unlimited normal-policy run with `BASIS_FINAL_CLOSURE_FAILED`, prepare a new run from that checkpoint and execute it.
 
 ```sh

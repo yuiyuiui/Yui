@@ -237,26 +237,7 @@ def translation_attempt(job, authority, budgets, progress):
                 result=f.translate(job['case'],source,current_interface,directory/'workflow',budgets.serial,progress,
                     proof_budget=budgets.proof,problem=basis.problem_inputs(job),authority=authority,
                     prior_interface=prior_interface,diagnostics=diagnostics,prior_run=repair_prior_run,sessions=sessions)
-            summary={'status':result['audit_b']['status'],'workflow':str(directory/'workflow'),
-                     'acceptance_basis':result['audit_b']['acceptance_basis']}
-            if result['status']=='DIFFERENT_RESULT_DELIVERED':
-                summary['delivery']={'findings':bind(result['audit_b']['findings']),
-                    'decision':result['user_decision'],'proof':bind(result['proof']),
-                    'review_coverage':result['audit_b']['review_coverage']}
-            else:summary['review']=bind(result['audit_b']['receipt_path'])
-            write(root/'audit-b'/f'{attempt:04d}.json',summary)
-            if result['status']=='DIFFERENT_RESULT_DELIVERED':
-                warning=json.loads((root/'warn.json').read_text()) if (root/'warn.json').exists() else {}
-                warning.update(status='ORIGINAL_GOAL_NOT_COMPLETED',message=result['warning'],
-                    actual_proof=result['proof'],findings=result['audit_b']['findings'])
-                write(root/'warn.json',warning)
-                with (root/'warn.md').open('a') as stream:stream.write('\n# Original goal not completed\n\n'+result['warning']+'\n')
-            if result['audit_b'].get('freeze_deviation'):
-                warning=json.loads((root/'warn.json').read_text()) if (root/'warn.json').exists() else {'status':'FROZEN_INTERFACE_DEVIATION'}
-                warning['freeze_deviation']={'message':result['audit_b']['warning'],
-                    'receipt':result['audit_b']['receipt_path'],'source_fidelity_accepted':True}
-                write(root/'warn.json',warning)
-                with (root/'warn.md').open('a') as stream:stream.write('\n## Frozen interface deviation\n\n'+result['audit_b']['warning']+'\n')
+            record_translation(root,directory,result)
             return result
         except StageFailure as error:
             phase=error.result.get('phase')
@@ -278,6 +259,29 @@ def translation_attempt(job, authority, budgets, progress):
             if not prior_interface.is_file():raise
             write(root/'repairs'/f'interface-{attempt:04d}.json',{'diagnosis':bind(report),
                 'route':'reviewed_internal_T_repair' if internal_context else 'same_pre_freeze_author_and_reviewer','source_unchanged':True})
+
+
+def record_translation(root,directory,result):
+    summary={'status':result['audit_b']['status'],'workflow':str(directory/'workflow'),
+             'acceptance_basis':result['audit_b']['acceptance_basis']}
+    if result['status']=='DIFFERENT_RESULT_DELIVERED':
+        summary['delivery']={'findings':bind(result['audit_b']['findings']),
+            'decision':result['user_decision'],'proof':bind(result['proof']),
+            'review_coverage':result['audit_b']['review_coverage']}
+    else:summary['review']=bind(result['audit_b']['receipt_path'])
+    write(root/'audit-b'/f'{directory.name}.json',summary)
+    if result['status']=='DIFFERENT_RESULT_DELIVERED':
+        warning=json.loads((root/'warn.json').read_text()) if (root/'warn.json').exists() else {}
+        warning.update(status='ORIGINAL_GOAL_NOT_COMPLETED',message=result['warning'],
+            actual_proof=result['proof'],findings=result['audit_b']['findings'])
+        write(root/'warn.json',warning)
+        with (root/'warn.md').open('a') as stream:stream.write('\n# Original goal not completed\n\n'+result['warning']+'\n')
+    if result['audit_b'].get('freeze_deviation'):
+        warning=json.loads((root/'warn.json').read_text()) if (root/'warn.json').exists() else {'status':'FROZEN_INTERFACE_DEVIATION'}
+        warning['freeze_deviation']={'message':result['audit_b']['warning'],
+            'receipt':result['audit_b']['receipt_path'],'source_fidelity_accepted':True}
+        write(root/'warn.json',warning)
+        with (root/'warn.md').open('a') as stream:stream.write('\n## Frozen interface deviation\n\n'+result['audit_b']['warning']+'\n')
 
 
 def execute(job, root=None):
@@ -320,6 +324,11 @@ def execute(job, root=None):
                 if resume.get('mode')=='basis-final-closure':
                     import basis_closure_recovery
                     result=basis_closure_recovery.run(job,progress)
+                elif resume.get('mode')=='proof-assembly':
+                    import assembly_recovery, basis_closure_recovery
+                    directory,intermediate=assembly_recovery.run(job,budgets.serial,progress)
+                    record_translation(root,directory.parent,intermediate)
+                    result=basis_closure_recovery.close_and_deliver(job,progress,directory,intermediate)
                 elif job.get('workflow_protocol'):
                     import workflow_execution
                     result=workflow_execution.run(job,recorder,budgets,progress,snapshot=job['runtime_snapshot'])

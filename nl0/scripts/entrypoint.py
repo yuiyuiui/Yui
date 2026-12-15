@@ -63,6 +63,8 @@ def parsers(commands):
         help='Continue an exited frozen proof queue stopped only by native-process cleanup faults')
     repairs.add_argument('--repair-proof-io',action='store_true',
         help='Continue an exited frozen proof queue after recorded ENOSPC; retain own drafts and recheck bodies')
+    repairs.add_argument('--repair-assembly',action='store_true',
+        help='Resume a cancelled assembly from the selected complete local proofs in a fresh run')
     repairs.add_argument('--repair-basis-closure',action='store_true',
         help='After cancellation and verified exit, repeat only failed final basis closure from accepted artifacts')
     continuation=commands.add_parser('continue-graph',help='Continue an exited local NL0 graph return on a setup-qualified carrier')
@@ -247,8 +249,10 @@ def dispatch(args):
         import basis_defect
         import native_cleanup_recovery
         import proof_io_recovery
+        import assembly_recovery
         import basis_closure_recovery
         prepared=[basis_defect.prepare(path) if getattr(args,'repair_basis',False) else
+              assembly_recovery.prepare(path) if getattr(args,'repair_assembly',False) else
               basis_closure_recovery.prepare(path) if getattr(args,'repair_basis_closure',False) else
               native_cleanup_recovery.prepare(path) if getattr(args,'repair_native_cleanup',False) else
               proof_io_recovery.prepare(path) if getattr(args,'repair_proof_io',False) else

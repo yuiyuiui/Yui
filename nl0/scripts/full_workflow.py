@@ -264,6 +264,11 @@ def from_interface(case,source,interface,destination,budget,progress,*,proof_bud
         prior_run=prior_run,reviewed_interface=review_directory/'review.json',sessions=sessions)
     if not workflow.proof_rounds.locally_complete(proof.get('status')):
         raise StageFailure('PROOF_UNFINISHED','Actual Lean proof queue unfinished; preserve each node outcome',phase='proof',evidence=proof_directory/'report.json')
+    return assemble(case,frozen,destination,budget,progress,sessions=sessions)
+
+
+def assemble(case,frozen,destination,budget,progress,*,sessions=None):
+    """Build and inspect the selected round, repairing only the connection when needed."""
     import audit_b,final_acceptance,lean_timeout_policy
     workflow.prepare_audit(destination)
     try:

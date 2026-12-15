@@ -316,6 +316,27 @@ space does not establish the cause of historical ENOSPC or guarantee future
 writes. A truncated input/profile/draft record prevents this exact recovery;
 never patch the prior logs or create synthetic PASS/result records to qualify it.
 
+### Cancelled assembly
+
+```sh
+python3 -B /path/to/Yui/nl0/scripts/yui.py resume OLD_RUN --repair-assembly --prepare-only
+python3 -B /path/to/Yui/nl0/scripts/yui.py execute NEW_RUN --detach
+```
+
+Use the original unlimited, normal-policy full/unconditional job cancelled
+during assembly or connection repair. Resolve incidents and confirm finalization
+and all owned process exits first. Chained recovery jobs are ineligible.
+The active source, checked basis, independent interface review and explicit last
+round must still agree. Every local proof needs a successful check. A current
+repair request, a pending draft or an already accepted assembly cannot qualify.
+
+The new run reads the old checkpoint without editing it and retains prior costs
+separately. Audit B can reuse a cited local check only under its original exact
+cache key. Missing or incompatible cache entries require a native recheck.
+Changed evidence and invalid required receipts block recovery. No auxiliary
+modules are imported from the old run. The usual connection repair, final audit,
+unconditional closure and verified delivery gates still apply.
+
 The common model carrier retries positively identified temporary remote errors
 (capacity, service availability, transient rate limiting or connection failures)
 inside the same isolated thread. It retains actual drafts, source probes and
