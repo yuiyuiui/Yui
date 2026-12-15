@@ -1,5 +1,8 @@
 """Offline lifecycle regressions: no model, provider, theorem or Lean calls."""
 import harness_support
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+import hashlib
 import io
 import errno
 import http.client
@@ -288,6 +291,172 @@ class FaultControlTests(FaultFixture,unittest.TestCase):
             self.assertEqual(outcomes,[])
         finally:self.cancel(gate);thread.join(timeout=3)
         self.assertFalse(thread.is_alive());self.assertEqual(outcomes,['user_cancelled'])
+
+
+class ModelAlertTests(FaultFixture,unittest.TestCase):
+    class Paused(Exception):pass
+
+    def setUp(self):
+        super().setUp()
+        self.root=self.root.resolve()
+        execution.atomic(self.root/'.yui-run.json',{'root':str(self.root)})
+        execution.atomic(self.root/'job.json',{'run_id':'fixture'})
+        execution.atomic(self.root/'owner-context.json',{'thread_id':'owner'})
+        self.profile={**harness_support.PROFILES['lean'],'profile_key':'nl02lean',
+            'config_sha256':'a'*64,'selection_origin':'explicit_run'}
+        self.denied={'codexErrorInfo':{'httpConnectionFailed':{'httpStatusCode':403}},
+            'message':'Forbidden, url: https://example.org, cf-ray: 0123456789abcdef-HKG',
+            'additionalDetails':None,'misalignment':None}
+        self.missing={'codexErrorInfo':'modelNotFound','message':'Unavailable model'}
+        self.alerts=self.root/'logs/model-alerts'
+
+    def pause(self,name,error=None,*,profile=None,wait=None,root=None):
+        def paused(_):raise self.Paused
+        gate=faults.Gate((root or self.root)/'logs'/name,notify=self.notifier,wait=wait or paused)
+        checkpoint={'thread_id':'worker-'+name,'turn_id':name,'profile':profile or self.profile}
+        if wait:gate.pause(error or self.denied,checkpoint=checkpoint)
+        else:
+            with self.assertRaises(self.Paused):gate.pause(error or self.denied,checkpoint=checkpoint)
+        return gate
+
+    def test_only_matching_native_access_notices_share_a_window(self):
+        first=self.pause('proof')
+        self.assertIn('yui.py errors ',self.notifier.call_args.args[1])
+        before=first.path.read_bytes()
+        other=self.pause('diagnosis',{**self.denied,'message':self.denied['message'].replace('0123','ffff')})
+        self.assertEqual(other.state['notification']['first_incident'],first.state['incident'])
+        self.assertEqual(other.state['notification']['status'],'SUPPRESSED')
+        self.assertEqual(first.path.read_bytes(),before)
+        self.pause('model',self.missing)
+        self.assertEqual(self.pause('again',self.missing).state['notification']['status'],'SUPPRESSED')
+        self.pause('body',{**self.denied,'message':'Other denial'})
+        self.pause('region',{**self.denied,'message':self.denied['message'].replace('HKG','SIN')})
+        self.pause('effort',profile={**self.profile,'reasoning_effort':'high'})
+        self.pause('id',profile={**self.profile,'id':'another-model'})
+        execution.atomic(self.root/'owner-context.json',{'thread_id':'other-owner'})
+        self.pause('recipient')
+        execution.atomic(self.root/'job.json',{'run_id':'different'})
+        self.pause('binding')
+        self.assertEqual(self.notifier.call_count,8)
+        self.assertEqual(len({tuple(r['resume_command']) for r in faults.pending(self.root)}),10)
+        for path in self.alerts.glob('*.json'):
+            self.assertNotIn('example.org',path.read_text())
+
+    def test_concurrent_outboxes_wait_for_receipt_without_spending_attempts(self):
+        entered=threading.Event();release=threading.Event()
+        def queue_once(owner,message):
+            entered.set()
+            if not release.wait(5):raise TimeoutError
+            return {'status':'QUEUED'}
+        self.notifier.side_effect=queue_once
+        with ThreadPoolExecutor(max_workers=9) as pool:
+            sender=pool.submit(self.pause,'sender')
+            try:
+                self.assertTrue(entered.wait(3))
+                peers=list(pool.map(self.pause,map(str,range(8))))
+                self.assertFalse(list(self.alerts.glob('*.json')))
+                for gate in peers:
+                    self.assertEqual(gate.state['notification']['status'],'PENDING')
+                    self.assertEqual(gate.notification_attempts,0)
+            finally:release.set()
+            first=sender.result()
+            list(pool.map(faults.Gate.report,peers))
+        self.notifier.assert_called_once()
+        for gate in peers:
+            self.assertEqual(gate.state['notification']['status'],'SUPPRESSED')
+            self.assertEqual(gate.state['notification']['first_incident'],first.state['incident'])
+        path,=self.alerts.glob('*.json')
+        ledger=json.loads(path.read_text())
+        self.assertEqual(ledger['suppressed_count'],8)
+        self.assertEqual(set(ledger['incidents']),{g.state['incident'] for g in [first,*peers]})
+
+    def test_pending_timeout_and_damaged_records_never_authorize_silence(self):
+        execution.atomic(self.root/'owner-context.json',None)
+        self.notifier.side_effect=[{'status':'PENDING'}]
+        unowned=self.pause('unowned')
+        self.assertIsNone(self.notifier.call_args.args[0])
+        self.assertEqual(unowned.state['notification']['status'],'PENDING')
+        execution.atomic(self.root/'owner-context.json',{'thread_id':'owner'})
+        self.notifier.reset_mock()
+        self.notifier.side_effect=[TimeoutError('offline'),{'status':'PENDING'}]
+        failed=self.pause('failed');failed.report()
+        self.assertEqual(failed.notification_attempts,2)
+        self.assertFalse(list(self.alerts.glob('*.json')))
+        self.notifier.side_effect=None
+        first=self.pause('new')
+        failed.report()
+        self.assertEqual(failed.state['notification']['first_incident'],first.state['incident'])
+        self.assertEqual(failed.notification_attempts,2)
+        path,=self.alerts.glob('*.json')
+        path.write_text('{')
+        self.pause('corrupt')
+        path.unlink()
+        leader=self.pause('gone')
+        (leader.logs/'error-incidents'/(leader.state['incident']+'.json')).unlink()
+        self.pause('missing-receipt')
+        self.assertEqual(self.notifier.call_count,6)
+        self.assertEqual(json.loads(path.read_text())['suppressed_count'],0)
+        atomic=execution.atomic
+        def full(target,value):
+            if target==path:raise OSError(errno.ENOSPC,'ledger unavailable')
+            atomic(target,value)
+        with patch.object(execution,'atomic',new=full):
+            self.assertEqual(self.pause('cannot-append').state['notification']['status'],'QUEUED')
+            path.unlink()
+            self.assertEqual(self.pause('cannot-open').state['notification']['status'],'QUEUED')
+        self.assertEqual(self.notifier.call_count,8)
+        self.assertFalse(path.exists())
+
+    def test_expiry_is_fixed_and_old_pauses_never_requeue(self):
+        now=datetime(2026,1,1,tzinfo=timezone.utc)
+        with patch.object(execution,'now',new=lambda:now.isoformat()):
+            first=self.pause('first');now+=timedelta(seconds=299)
+            old=self.pause('old')
+            path,=self.alerts.glob('*.json');before=path.read_bytes()
+            old.report();now+=timedelta(seconds=1);old.report();first.report()
+            self.assertEqual(path.read_bytes(),before)
+            new=self.pause('next')
+            self.assertEqual(self.pause('peer').state['notification']['first_incident'],new.state['incident'])
+            old.report()
+        self.assertEqual(self.notifier.call_count,2)
+        self.assertEqual(json.loads(path.read_text())['suppressed_count'],1)
+
+    def test_only_completed_resume_renews_alert_and_preserves_incident_hashes(self):
+        import jobs
+        problem=self.root/'problem.md';problem.write_text('Independent live recovery.')
+        root=Path(jobs.prepare(problem,track='nl0',profiles=harness_support.PROFILES)['root'])
+        execution.atomic(root/'owner-context.json',{'thread_id':'owner'})
+        first=self.pause('first',root=root)
+        original=first.logs/'error-incidents'/(first.state['incident']+'.json')
+        before=original.read_bytes()
+        def request(_):
+            row,=[r for r in faults.pending(root) if r['stage']=='second']
+            self.assertEqual(row['notification']['status'],'SUPPRESSED')
+            faults.resume(root,row['incident'])
+            self.pause('before-ack',root=root)
+            self.notifier.assert_called_once()
+        second=self.pause('second',root=root,wait=request)
+        self.assertEqual(second.state['state'],'RESUMED')
+        new=self.pause('new',root=root)
+        peer=self.pause('after-ack',root=root)
+        self.assertEqual(peer.state['notification']['first_incident'],new.state['incident'])
+        self.assertEqual(self.notifier.call_count,2)
+        self.assertEqual({r['stage'] for r in faults.pending(root)},{'first','before-ack','new','after-ack'})
+        self.assertEqual(original.read_bytes(),before)
+        receipt,=second.resumed
+        self.assertEqual(receipt['sha256'],hashlib.sha256(Path(receipt['path']).read_bytes()).hexdigest())
+
+    def test_wrapped_local_and_unclassified_failures_notify_individually(self):
+        cases=[{'code':'harness_bug','cause':self.denied},{**self.denied,'code':'local_protocol_rejected'},
+            {**self.denied,'additionalDetails':{'cleanup':'failed'}},{**self.missing,'status':403},
+            {'httpStatusCode':403},{'code':'model_not_found'},{'code':'network_error'},
+            {'code':'unclassified'},OSError(errno.ENOSPC,'full disk')]
+        self.assertEqual(remote_retry.diagnose(cases[0])['category'],'model_auth')
+        for i,error in enumerate(cases):
+            for j in range(2):self.pause(f'{i}-{j}',error)
+        for name in ('x','y'):self.pause(name,profile={'id':'incomplete'})
+        self.assertEqual(self.notifier.call_count,2*len(cases)+2)
+        self.assertFalse(self.alerts.exists())
 
 
 class GapDecisionTests(FaultFixture,unittest.TestCase):

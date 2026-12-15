@@ -1,6 +1,8 @@
 """Local fault treatment and operator controls, independent of model availability."""
 from __future__ import annotations
 
+from datetime import datetime
+import fcntl
 import json
 import hashlib
 import os
@@ -21,6 +23,7 @@ import remote_retry
 
 
 VERSION = 'yui-fault-lifecycle-1'
+MODEL_ALERT_SECONDS = 300
 BLOCKERS = {'SUBSTANTIVE_GAP','SUSPECTED_GAP','SOURCE_UNAVAILABLE','MISSING_SOURCE_STATEMENT',
     'INPUT_CONFLICT','SOURCE_CHANGE_REQUIRES_USER','AUDIT_A_NONPASS','MATHEMATICAL_REVIEW_FAILED',
     'REVIEW_UNVERIFIED','REVIEW_INCOMPLETE','PROOF_REPAIR_STALLED','REPAIR_UNCHANGED','REPAIR_CYCLE',
@@ -109,6 +112,56 @@ def queue_notification(thread, message, *, resume=False):
         return {'status': 'PENDING', 'reason': redact(type(error).__name__+': '+str(error)),**request}
 
 
+def model_alert_key(state, owner):
+    """Group only the two native access errors observed across independent workers."""
+    fault=state['fault'];error=state.get('error');checkpoint=state.get('checkpoint',{})
+    if (not isinstance(owner,str) or not owner.strip() or not state.get('requires_job_binding')
+            or not state.get('job_binding') or not state.get('resumable') or fault['category']!='model_auth'
+            or not checkpoint.get('thread_id') or not checkpoint.get('turn_id')):
+        return None
+    profile=checkpoint.get('profile')
+    fields=('id','reasoning_effort','speed','profile_key','config_sha256','selection_origin')
+    if (not isinstance(profile,dict) or not all(profile.get(k) for k in fields)
+            or profile.get('automatic_fallback') is not False):
+        return None
+    if (not isinstance(error,dict) or not isinstance(error.get('message'),str) or not error['message']
+            or error.keys()-{'codexErrorInfo','message','additionalDetails','misalignment'}
+            or error.get('additionalDetails') is not None or error.get('misalignment') is not None):
+        return None
+    signature=(fault['codes'],fault['http_statuses'],error.get('codexErrorInfo'))
+    if signature not in ((['httpconnectionfailed'],[403],{'httpConnectionFailed':{'httpStatusCode':403}}),
+                         (['modelnotfound'],[],'modelNotFound')):
+        return None
+    # Retain the response body, endpoint and location. Only the request ID varies per call.
+    message=re.sub(r'(?<=, cf-ray: )[0-9a-fA-F]{16}(?=-[A-Z]{3}\Z)','',error['message'])
+    key=[state['job_binding'],owner,profile,fault,{**error,'message':message}]
+    return hashlib.sha256(json.dumps(key,sort_keys=True).encode()).hexdigest()
+
+
+def active_alert(root, path):
+    """A window is advisory. Check its receipts without changing any incident."""
+    try:
+        window=json.loads(path.read_text())
+        first=window['first_incident'];members=window['incidents']
+        age=datetime.fromisoformat(execution.now())-datetime.fromisoformat(window['queued_at_utc'])
+        if (not 0<=age.total_seconds()<MODEL_ALERT_SECONDS or not isinstance(members,dict)
+                or first not in members or window['suppressed_count']!=len(members)-1):
+            return None
+        for incident,logs in members.items():
+            archive=root/logs/'error-incidents'/(incident+'.json')
+            if not archive.resolve().is_relative_to(root) or archive.is_symlink():return None
+            row=json.loads(archive.read_text())
+            notice=row['notification']
+            if row['incident']!=incident or row['state']!='PAUSED_ERROR':return None
+            if incident==first:
+                if (notice['status']!='QUEUED' or notice['at_utc']!=window['queued_at_utc']
+                        or notice['fingerprint']!=path.stem):return None
+            elif notice['status']!='SUPPRESSED' or notice['first_incident']!=first:return None
+        return window
+    except (OSError,ValueError,KeyError,TypeError):
+        return None
+
+
 class Gate:
     def __init__(self, logs, *, recorder=None, task=None, stage=None, notify=None, wait=None):
         self.logs = Path(logs).resolve();self.logs.mkdir(parents=True, exist_ok=True)
@@ -148,12 +201,14 @@ class Gate:
 
     def owner(self):
         path = self.root/'owner-context.json'
-        try:return json.loads(path.read_text()).get('thread_id')
+        try:
+            context=json.loads(path.read_text())
+            return context.get('thread_id') if isinstance(context,dict) else None
         except (OSError, ValueError):return os.environ.get('YUI_OWNER_THREAD_ID') or os.environ.get('CODEX_THREAD_ID')
 
     def report(self):
         """A persisted bounded outbox; no LLM, no repeated successful messages."""
-        if self.state.get('notification', {}).get('status') == 'QUEUED':return
+        if self.state.get('notification', {}).get('status') in {'QUEUED','SUPPRESSED'}:return
         for receipt in self.state.get('checkpoint',{}).get('source_issue_notices',[]):
             try:
                 path=Path(receipt['path'])
@@ -164,6 +219,46 @@ class Gate:
                     self.persist();return
             except (OSError,ValueError,KeyError):pass
         if self.notification_attempts >= 3:return
+        owner=self.owner()
+        key=model_alert_key(self.state,owner) if getattr(self,'operation',None) is None else None
+        if not key:return self._send(owner)
+        path=self.root/'logs/model-alerts'/(key+'.json')
+        attempts=self.notification_attempts
+        try:
+            path.parent.mkdir(parents=True,exist_ok=True)
+            # Serialize short ledger updates even when many outboxes tick together.
+            with path.with_suffix('.lock').open('a') as lock:
+                fcntl.flock(lock,fcntl.LOCK_EX)
+                self._report_model(owner,path,lock)
+        except OSError:
+            # A damaged ledger cannot silence a pause or repeat an actual queue attempt.
+            if self.notification_attempts==attempts and self.state['notification']['status']=='PENDING':
+                self._send(owner,key)
+
+    def _report_model(self,owner,path,lock):
+        window=active_alert(self.root,path)
+        incident=self.state['incident'];logs=str(self.logs.relative_to(self.root))
+        if window:
+            window['incidents'][incident]=logs
+            window['suppressed_count']=len(window['incidents'])-1
+            execution.atomic(path,window)
+            self.state['notification']={'status':'SUPPRESSED','first_incident':window['first_incident'],
+                'attempts':self.notification_attempts,'at_utc':execution.now()}
+            self.persist()
+            return
+        # A busy sender defers peers to their next outbox tick without spending an attempt.
+        with path.with_suffix('.send.lock').open('a') as sender:
+            try:fcntl.flock(sender,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            except BlockingIOError:return
+            fcntl.flock(lock,fcntl.LOCK_UN)
+            self._send(owner,path.stem)
+            notice=self.state['notification']
+            if notice['status']=='QUEUED' and 'persistence_error' not in self.state:
+                fcntl.flock(lock,fcntl.LOCK_EX)
+                execution.atomic(path,{'first_incident':incident,'queued_at_utc':notice['at_utc'],
+                    'incidents':{incident:logs},'suppressed_count':0})
+
+    def _send(self,owner,fingerprint=None):
         self.notification_attempts += 1
         operation=getattr(self,'operation',None)
         if operation is not None and self.notification_attempts==1:operation.dispatch_started(self)
@@ -195,9 +290,13 @@ class Gate:
         if case_deadline_error(self.state.get('error')):
             text+='\nThe explicit whole-case budget is exhausted. Ordinary resume cannot extend it; preserve this checkpoint or explicitly cancel. Any continuation needs a separately authorized budget and supported checkpoint.'
         notify=operation.notify if operation is not None and self.notify is queue_notification else self.notify
-        try:result = notify(self.owner(), text)
+        if fingerprint:
+            text+='\nMatching alerts may be grouped for five minutes. Inspect each pause with '+shlex.join(
+                [*self.state['resume_command'][:3],'errors',str(self.root)])
+        try:result = notify(owner, text)
         except Exception as error:result = {'status':'PENDING', 'reason':redact(str(error))}
         self.state['notification'] = {**result, 'attempts':self.notification_attempts, 'at_utc':execution.now()}
+        if fingerprint and result['status']=='QUEUED':self.state['notification']['fingerprint']=fingerprint
         self.persist()
 
     def pause(self, error, *, retries=0, resumable=True, checkpoint=None, decisions=(), operation=None,

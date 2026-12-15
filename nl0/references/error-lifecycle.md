@@ -127,12 +127,25 @@ to a real receiving task if desktop delivery is wanted.
 
 Python calls the installed local `codex queue --thread ID --message TEXT` with
 fixed diagnostic text. It requires a compatible local CLI and the desktop task
-to exist; notification generation itself needs neither internet nor an LLM.
+to exist. Notification generation itself needs neither internet nor an LLM.
 The script uses `YUI_CODEX_BINARY`/normal runtime discovery, never a developer's
-absolute home path. One successful notification per incident is sufficient.
-Failed delivery remains a local outbox with at most three bounded delivery
-attempts 60seconds apart; it never abandons the paused task. The owner heartbeat
-also reports pending error metadata and must not mark a pause terminal.
+absolute home path. Failed delivery stays `PENDING` in the local outbox for up
+to three attempts 60 seconds apart. The owner heartbeat also reports pending
+error metadata and must not mark a pause terminal.
+
+Only native HTTP 403 connection failures and `modelNotFound` can share an
+alert. The run binding, owner thread, full model profile, structured error and
+redacted payload must match. Only the trailing `cf-ray` request ID is ignored.
+Wrapped, mixed and other faults retain individual alerts.
+
+The first `QUEUED` receipt starts a fixed 300-second window under
+`RUN/logs/model-alerts/`. While a send is in progress, peers defer to their
+next outbox check without consuming an attempt. Matching pauses record
+`SUPPRESSED` and the first incident ID. A new incident alerts again after
+expiry, after any member actually reaches `RESUMED`, or when the window
+cannot be verified. Existing suppressed pauses never requeue on expiry.
+Use `yui.py errors RUN` to list every pause. Each keeps its own diagnostic,
+execution history and recovery command.
 
 ## Inspect, resume, cancel
 
