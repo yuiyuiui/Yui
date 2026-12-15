@@ -500,7 +500,7 @@ class HelperWork:
             sid=request.parent.name
             if sid not in self.jobs:
                 if self.pool is None:
-                    self.pool=ThreadPoolExecutor(max_workers=min(2,self.budget.configuration['effective']))
+                    self.pool=ThreadPoolExecutor(max_workers=self.budget.configuration['effective'])
                 key='private-'+local_helpers.digest([str(stage.logs),sid])[:24]
                 self.recorder.task(key,parent_task=stage.execution_task,role='proof',activity='QUEUED',
                     helper_id=sid,private_request=bind(request),parent_attempt=bind(attempt))

@@ -7,6 +7,7 @@ import shutil
 import symtable
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -294,6 +295,217 @@ class PrivateHandoffTests(unittest.TestCase):
         key=stage.helper_work.jobs[slow][0]
         self.assertEqual(recorder.state['tasks'][key]['state'],'CANCELLED')
         self.assertEqual(stage.budget.report()['active_model_stages'],0)
+
+    def batch_parent(self, name, budget, header='import Init\n'):
+        # Small declarations keep the concurrent native checks inexpensive.
+        req=handoff.read_request(handoff.issue(self.root/'batch',**{**self.task,'header':header}))
+        stage=model_pilot.Stage(self.root/name,req.contract,'proof',None,req.plan,'T001',budget=budget)
+        self.addCleanup(shutil.rmtree,stage.work,True)
+        stage.execution=budget.execution
+        stage.execution_task=name
+        stage.thread_id=name
+        stage.active_turn_id='dispatch'
+        stage.execution.task(name,state='RUNNING',role='proof')
+        with execution_state.activate(stage.execution,name),budget:
+            failed=stage.dispatch('check_transition',{'proof':'exact Nat.zero'})
+            self.assertEqual((failed['status'],failed['candidate']),('LEAN-CHECK-FAILED',1))
+        return stage
+
+    def test_helper_pool_uses_full_budget_after_small_first_batch(self):
+        config=concurrency.resolve(6,known_limit=4)
+        recorder=execution_state.Recorder(self.root/'batches','proof',config)
+        self.addCleanup(recorder.close,'FINISHED')
+        budget=concurrency.Budget(config,execution=recorder,role='proof')
+        items=[self.helper(f'({i} : Nat) = {i}') for i in range(6)]
+        for first in (6,1):
+            parent=self.batch_parent(f'parent-{first}',budget)
+            started=[]
+            lock=threading.Lock()
+            full,release=threading.Event(),threading.Event()
+
+            def hold(request,shared):
+                with shared:
+                    with lock:
+                        started.append(request.parent.name)
+                        if len(started)==4:full.set()
+                    self.assertTrue(release.wait(10))
+
+            def issue(batch):
+                return parent.dispatch('dispatch_helpers',{'candidate':1,'obligations':batch})['task_ids']
+
+            with self.subTest(first=first),patch.object(obligations,'deliver',new=hold), \
+                    execution_state.activate(recorder,parent.execution_task),parent.helper_work,budget:
+                ids=issue(items[:first])
+                if first<6:ids.extend(issue(items[first:]))
+                self.assertEqual(issue([items[0],items[0]]),ids[:1])
+                with budget.suspended():
+                    try:
+                        self.assertTrue(full.wait(3),f'Only {len(started)} helpers started')
+                        states=parent.dispatch('helper_status',{})['tasks']
+                        self.assertEqual([row['task_id'] for row in states],ids)
+                        self.assertEqual([row['status'] for row in states],['running']*4+['queued']*2)
+                    finally:
+                        release.set()
+                    for sid in ids:parent.helper_work.job(sid)[2].result(timeout=5)
+                self.assertCountEqual(started,ids)
+
+    def test_private_batches_share_model_and_native_limits_and_resume(self):
+        for width,limit,count in ((4,2,2),(1,1,1)):
+            with self.subTest(width=width),self.lean_limit(limit):
+                config=concurrency.resolve('auto',node_count=width)
+                recorder=execution_state.Recorder(self.root/f'run-{width}','proof',config,time_budget_seconds=60)
+                self.addCleanup(recorder.close,'FINISHED')
+                budget=concurrency.Budget(config,execution=recorder,role='proof')
+                parents=[self.batch_parent(f'parent-{width}-{i}',budget) for i in range(count)]
+                together=threading.Barrier(count,timeout=10)
+                full=threading.Event()
+                lock=threading.Lock()
+                active=set()
+                models,processes=[],[]
+                register=recorder.register_process
+
+                def observe(*args,**kwargs):
+                    result=register(*args,**kwargs)
+                    with recorder.lock:
+                        processes.append(sum(p.poll() is None for p in recorder._handles.values()))
+                    return result
+
+                def offline_model(child):
+                    # Stage.execute has acquired the real shared model budget.
+                    with lock:
+                        active.add(child.execution_task)
+                        models.append(len(active))
+                        if len(active)==width:full.set()
+                    try:
+                        full.wait(15)
+                        report={'status':'UNFINISHED','stop_reason':'DEADLINE'}
+                        write(child.logs/'result.json',report)
+                        return report,None
+                    finally:
+                        with lock:active.remove(child.execution_task)
+                        shutil.rmtree(child.work)
+
+                def run(parent):
+                    work=parent.helper_work
+                    with execution_state.activate(recorder,parent.execution_task),work,budget:
+                        together.wait()
+                        ids=parent.dispatch('dispatch_helpers',{'candidate':1,
+                            'obligations':[self.helper(f'({i} : Nat) = {i}') for i in range(3)]})['task_ids']
+                        while pending:=[sid for sid in ids if not work.job(sid)[2].done()]:
+                            if parent.dispatch('wait_for_helpers',{'task_ids':pending})['wait_registered']:
+                                work.after_turn()
+                        self.assertEqual(ir.load(parent.logs/'helper-wait.json')['status'],'RESUMED')
+                        for sid in ids:
+                            self.assertEqual(parent.dispatch('collect_helper',{'task_id':sid})['status'],'unfinished')
+                    self.assertFalse(any(t.is_alive() for t in work.pool._threads))
+
+                with patch.object(recorder,'register_process',new=observe), \
+                        patch.object(model_pilot.Stage,'_execute',new=offline_model),ThreadPoolExecutor(count) as pool:
+                    list(pool.map(run,parents))
+                self.assertEqual((len(models),max(models)),(3*count,width))
+                self.assertEqual((len(processes),max(processes)),(3*count,limit))
+                self.assertEqual(budget.report()['observed_peak_model_stages'],width)
+                self.assertEqual(budget.report()['active_model_stages'],0)
+                self.assertFalse(active)
+                self.assertTrue(all(p.poll() is not None for p in recorder._handles.values()))
+
+    def test_out_of_order_batch_registers_only_checked_helpers(self):
+        config=concurrency.resolve(4)
+        recorder=execution_state.Recorder(self.root/'mixed','proof',config)
+        self.addCleanup(recorder.close,'FINISHED')
+        budget=concurrency.Budget(config,execution=recorder,role='proof')
+        parent=self.batch_parent('author',budget,'import Lean\n')
+        deliver=obligations.deliver
+        release=threading.Event()
+        proofs={'True':'exact True.intro','(1 : Nat) = 1':'rfl','False':'exact True.intro'}
+        targets=[*proofs,'MissingPrivateGoal','(2 : Nat) = 3','(3 : Nat) = 4']
+
+        def delayed(request,shared):
+            req=handoff.read_request(request)
+            target=req.source['type']
+            if target=='True':self.assertTrue(release.wait(60))
+            if target in proofs:
+                handoff.publish(req.root/'legacy-candidate.json',
+                    {'request_sha256':ir.digest(request),'proof':proofs[target]})
+            return deliver(request,shared)
+
+        def offline_model(child):
+            report={'status':'UNFINISHED','stop_reason':'DEADLINE'}
+            if ir.contract(child.cpath)['conclusion']['type']==targets[-1]:
+                # A claimed diagnosis without a confirmed submission has no repair authority.
+                report={'status':'REPAIR_REQUESTED','execution_health':'FAULT',
+                        'repair_request':{'locations':['/target'],'explanation':'Unverified request'}}
+            write(child.logs/'result.json',report)
+            shutil.rmtree(child.work)
+            return report,None
+
+        with patch.object(obligations,'deliver',new=delayed),patch.object(model_pilot.Stage,'_execute',new=offline_model), \
+                execution_state.activate(recorder,parent.execution_task),parent.helper_work,budget:
+            ids=parent.dispatch('dispatch_helpers',{'candidate':1,
+                'obligations':[self.helper(t) for t in targets]})['task_ids']
+            future=[parent.helper_work.job(sid)[2] for sid in ids]
+            try:
+                future[3].result(timeout=45)
+                self.assertFalse(future[0].done())
+            finally:
+                release.set()
+            for job in future:job.result(timeout=60)
+            self.assertEqual(parent.dispatch('helper_status',{})['tasks'],
+                             [{'task_id':sid,'status':'ready'} for sid in ids])
+            results={sid:parent.dispatch('collect_helper',{'task_id':sid}) for sid in reversed(ids)}
+            self.assertEqual([results[sid]['status'] for sid in ids],
+                ['checked','checked','execution_error','needs_parent_repair','unfinished','execution_error'])
+            self.assertEqual([results[sid]['accepted'] for sid in ids],[True,True,False,False,False,False])
+            self.assertEqual(parent.dispatch('collect_helper',{'task_id':ids[0]}),results[ids[0]])
+            self.assertEqual([h['statement'] for h in parent.local_helpers],[targets[1],targets[0]])
+            self.assertIsNone(parent.accepted)
+
+    def test_private_batch_interrupts_stop_running_and_queued_work(self):
+        for reason,error in (('parent',execution_state.Cancelled),('stage',TimeoutError),
+                             ('case',execution_state.CaseDeadlineExceeded)):
+            with self.subTest(reason=reason):
+                config=concurrency.resolve(4)
+                recorder=execution_state.Recorder(self.root/f'run-{reason}','proof',config,time_budget_seconds=30)
+                self.addCleanup(recorder.close,'FINISHED')
+                budget=concurrency.Budget(config,execution=recorder,role='proof')
+                parent=self.batch_parent(f'interrupt-{reason}',budget)
+                work=parent.helper_work
+
+                def interrupt():
+                    # The fourth helper can hold a slot only once the parent has yielded.
+                    if reason=='parent':
+                        recorder.flush(force=True)
+                        execution_state.request_cancel(recorder.root,parent.execution_task)
+                    elif reason=='stage':
+                        parent.started=time.monotonic()-2
+                        parent.timeout=1
+                    else:
+                        recorder.deadline=time.monotonic()-1
+
+                running=threading.Barrier(4,action=interrupt,timeout=10)
+                def blocked(request,shared):
+                    with shared:
+                        running.wait()
+                        while True:
+                            recorder.check(execution_state.current()[1])
+                            time.sleep(.01)
+
+                with patch.object(obligations,'deliver',new=blocked),self.assertRaises(error) as stopped, \
+                        execution_state.activate(recorder,parent.execution_task),work,budget:
+                    ids=parent.dispatch('dispatch_helpers',{'candidate':1,
+                        'obligations':[self.helper(f'({i} : Nat) = {i}') for i in range(6)]})['task_ids']
+                    self.assertTrue(parent.dispatch('wait_for_helpers',{'task_ids':ids})['wait_registered'])
+                    work.after_turn()
+                self.assertIs(type(stopped.exception),error)
+                self.assertEqual(len(work.jobs),6)
+                for key,_,future in work.jobs.values():
+                    self.assertTrue(future.done())
+                    self.assertIn(recorder.state['tasks'][key]['state'],{'CANCELLED','UNFINISHED'})
+                self.assertFalse(any(t.is_alive() for t in work.pool._threads))
+                self.assertEqual(budget.report()['active_model_stages'],0)
+                self.assertEqual(recorder.state['concurrency']['active_model_stages'],0)
+                self.assertFalse(parent.local_helpers)
+                self.assertIsNone(parent.accepted)
 
     def test_private_declarations_share_the_parent_lean_limit(self):
         for limit in (1,2):
