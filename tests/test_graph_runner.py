@@ -162,6 +162,33 @@ class PackagingTests(unittest.TestCase):
         self.assertEqual(stage.accepted['proof']['body'], body)
         self.assertEqual([h['proof'] for h in stage.accepted['proof']['helpers']], [REVISED])
 
+    def test_own_draft_pages_preserve_lines_and_check_evidence(self):
+        import model_pilot
+        stage=model_pilot.Stage(self.temp/'read',self.cpath,'proof',None,self.plan,'T001')
+        self.addCleanup(stage.release_resources,'USER_CANCELLED')
+        check={'status':'CHECK_PENDING'}
+        for kind,count in [('proof',120),('auxiliary',412)]:
+            lines=[f'-- line {i}' for i in range(count)]
+            stage.own_lean_drafts[kind][1]={'statement':'True','proof':'\n'.join(lines),'check':check}
+            args=dict(kind=kind,candidate=1,start=1,end=500)
+            page=stage.dispatch('read_lean_draft',args)
+            self.assertNotIn('error',page)
+            self.assertEqual((page['start'],page['end'],page['total_lines']),(1,min(count,250),count))
+            self.assertEqual(page['actual_check'],check)
+            self.assertEqual(page['has_more'],count>250)
+            self.assertEqual(page['next_start'],251 if count>250 else None)
+            body=page['proof'].splitlines()
+            if page['has_more']:
+                last=stage.dispatch('read_lean_draft',{**args,'start':page['next_start']})
+                self.assertEqual((last['start'],last['end'],last['next_start']),(251,count,None))
+                body.extend(last['proof'].splitlines())
+            self.assertEqual(body,lines)
+        for bad in ({'start':0},{'start':501},{'end':True},{'candidate':2},{'kind':'foreign'}):
+            with self.subTest(bad=bad):
+                self.assertIn('error',stage.dispatch('read_lean_draft',{**args,**bad}))
+        self.assertIsNone(stage.accepted)
+        self.assertEqual(stage.lean_calls,0)
+
     def test_retained_draft_edit_checks_the_whole_result_with_real_lean(self):
         import model_pilot
         stage = model_pilot.Stage(self.temp/'edit', self.cpath, 'proof', None, self.plan, 'T001')

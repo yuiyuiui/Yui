@@ -172,11 +172,14 @@ class Stage(carrier.NativeCarrier):
             self.tools += [carrier.tool('check_auxiliary','Compile one helper proposition and tactic body in exactly this local port context. This never accepts the final goal or adds a premise.',
                 {'statement':{'type':'string'},'proof':{'type':'string'},
                  'replace':{'type':'string','description':'Existing helper name for a body repair that preserves its statement and name.'}},['statement','proof']),
-                carrier.tool('read_lean_draft','Read only your own same-stage proof/helper attempts. kind=index lists attempts; proof/auxiliary returns the selected body lines and actual check. No other stage or file is accessible.',
+                carrier.tool('read_lean_draft','Read only your own same-stage proof/helper attempts. kind=index lists attempts. '
+                    'For proof/auxiliary, request inclusive 1-based body lines. Each page returns up to 250 lines and the actual check. Continue from next_start when has_more is true.',
                 {'kind':{'type':'string','enum':['index','proof','auxiliary']},'candidate':{'type':'integer'},'start':{'type':'integer'},'end':{'type':'integer'}},['kind','candidate','start','end'])]
             if instruction_arm=='yui':
                 self.tools.append(carrier.tool('report_proof_obstruction',
-                    'Request diagnosis while retaining this author. Reference current packet pointers and at most six actual own attempts. A source allegation requires source_issue with a verbatim source_quote and the mathematical defect. Ordinary errors, resource exhaustion or inability do not authorize ending the task.',
+                    'Request diagnosis while retaining this author. Use JSON pointers rooted inside the local packet (e.g. /target or /inputs/0) and at most six actual own attempts. '
+                    'For a source allegation, locate the relevant step (e.g. /source_steps/0) and include source_issue with a verbatim source_quote from that step and the mathematical defect. '
+                    'Ordinary errors, resource exhaustion or inability do not authorize ending the task.',
                     {},[]))
                 self.tools[-1]['inputSchema']=__import__('proof_repair').obstruction_schema()
                 self.system+=(' If the fixed interface or source appears inconsistent, report_proof_obstruction '
@@ -436,9 +439,13 @@ class Stage(carrier.NativeCarrier):
                 else:
                     ir.need(kind in self.own_lean_drafts,'unknown draft kind')
                     number=args['candidate'];ir.need(type(number) is int and number in self.own_lean_drafts[kind],'unknown own-stage draft')
-                    start,end=args['start'],args['end'];ir.need(type(start) is int and type(end) is int and 1<=start<=end and end-start<250,'Read at most 250 positive body lines')
+                    start,end=args['start'],args['end']
+                    ir.need(type(start) is int and type(end) is int and 1<=start<=end,'Use positive inclusive start/end line numbers')
                     row=self.own_lean_drafts[kind][number];lines=row['proof'].splitlines()
-                    result={'statement':row['statement'],'proof':'\n'.join(lines[start-1:end]),'total_lines':len(lines),'actual_check':row.get('check')}
+                    stop=min(end,start+249,len(lines))
+                    result={'statement':row['statement'],'proof':'\n'.join(lines[start-1:stop]),'actual_check':row.get('check'),
+                            'start':start,'end':stop,'total_lines':len(lines),'has_more':stop<len(lines),
+                            'next_start':stop+1 if stop<len(lines) else None}
             else:
                 raise PermissionError('tool not allowed for this stage')
             if 'exit_code' in result:

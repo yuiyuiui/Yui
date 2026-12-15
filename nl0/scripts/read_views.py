@@ -86,8 +86,8 @@ def resolve(document, pointer):
 
 def read_json(document, pointer='', *, offset=0, limit=250, metadata=None, max_bytes=MAX_TOOL_BYTES):
     """Large containers expose keys; strings expose exact continuation offsets."""
-    if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 250:
-        raise ValueError('Use a nonnegative offset and a limit from 1 to 250')
+    if type(offset) is not int or offset < 0 or type(limit) is not int or limit < 1:
+        raise ValueError('Use a nonnegative integer offset and a positive integer limit')
     value = resolve(document, pointer)
     base = {**(metadata or {}), 'pointer':pointer}
     if isinstance(value, str):
@@ -104,7 +104,7 @@ def read_json(document, pointer='', *, offset=0, limit=250, metadata=None, max_b
         raise ValueError('Offsets apply only to strings or container key pages')
     keys = list(value) if isinstance(value, dict) else list(range(len(value)))
     if offset > len(keys): raise ValueError('Key offset is outside the selected container')
-    count = min(limit, len(keys) - offset)
+    count = min(limit, 250, len(keys) - offset)
     while True:
         end = offset + count
         page = {**base, 'view':'keys', 'container':'object' if isinstance(value,dict) else 'array',

@@ -64,6 +64,22 @@ class ReadPageTests(unittest.TestCase):
         self.assertIs(read_json({'flag':False},'/flag')['value'],False)
         with self.assertRaises(ValueError):read_json(document,'/bad~2escape')
 
+    def test_large_json_limit_preserves_complete_values_and_key_continuations(self):
+        doc={'items':['x'*200]*301,'note':'complete'}
+        self.assertEqual(read_json(doc,'/note',limit=500),read_json(doc,'/note'))
+        batch=read_batch({'draft':json.dumps(doc)},[{'id':'draft','pointer':'/items','limit':500}])
+        first=batch['results'][0]
+        self.assertEqual(first['keys'],list(range(250)))
+        self.assertEqual((first['total_keys'],first['has_more'],first['next_offset']),(301,True,250))
+        last=read_json(doc,'/items',offset=first['next_offset'],limit=500)
+        self.assertEqual(last['keys'],list(range(250,301)))
+        self.assertIsNone(last['next_offset'])
+        for limit in (0,-1,True,1.5):
+            with self.subTest(limit=limit),self.assertRaises(ValueError):
+                read_json(doc,limit=limit)
+        with self.assertRaises(ValueError):read_json(doc,'/note',offset=20,limit=500)
+        with self.assertRaises(KeyError):read_json(doc,'/missing',limit=500)
+
     def test_batch_reads_declared_fragments_with_individual_coordinates(self):
         documents={'packet.json':json.dumps({'input':False,'output':'exact'}),
                    'source.txt':'first\nsecond\nthird'}
