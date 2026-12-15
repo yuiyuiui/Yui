@@ -7,6 +7,7 @@ import os
 import subprocess
 import sys
 import time
+from contextlib import nullcontext
 from contextvars import ContextVar
 from pathlib import Path
 
@@ -100,18 +101,23 @@ def run_lean(file: Path, work: Path, *, extra: list[Path] = (), sandbox: bool = 
              jobs: int | None = 1) -> dict:
     """Use one worker unless the caller explicitly leaves thread selection to Lean."""
     import lean_timeout_policy
+    import native_workspace
     from staging_storage import reserve, NATIVE_RESERVE
-    with reserve(work, NATIVE_RESERVE):
+    native_workspace.record(work, confirmed=True, phase='not-started')
+    recorder, task = current()
+    slot = recorder.lean_slot(task) if recorder else nullcontext()
+    with slot as retain_slot, reserve(work, NATIVE_RESERVE):
         limit, stage_limited = lean_timeout_policy.allowance(timeout)
         return _run_lean(file, work, extra=extra, sandbox=sandbox, output=output,
-                         timeout=limit, stage_limited=stage_limited, module_root=module_root, jobs=jobs)
+                         timeout=limit, stage_limited=stage_limited, module_root=module_root, jobs=jobs,
+                         retain_slot=retain_slot)
 
 
-def _run_lean(file, work, *, extra, sandbox, output, timeout, stage_limited, module_root=None, jobs=1):
+def _run_lean(file, work, *, extra, sandbox, output, timeout, stage_limited, module_root=None, jobs=1,
+              retain_slot=None):
     import lean_libraries
     import lean_timeout_policy
     import native_workspace
-    native_workspace.record(work, confirmed=True, phase='not-started')
     config = __import__('runtime_config')
     config.require_environment()
     heartbeats = config.native_heartbeats()
@@ -238,9 +244,14 @@ def _run_lean(file, work, *, extra, sandbox, output, timeout, stage_limited, mod
     finally:
         stopped = process is None
         if process is not None:
-            if owner:
-                try:stopped=stop_native(locals().get('result',{}),diagnose=sys.exc_info()[0] is None)
-                except (OSError,ValueError,subprocess.SubprocessError):stopped=False
+            try:
+                if owner:
+                    stopped=stop_native(locals().get('result',{}),diagnose=sys.exc_info()[0] is None)
+            except (OSError,ValueError,subprocess.SubprocessError):
+                stopped=False
+            finally:
+                if retain_slot and not stopped:
+                    retain_slot()
             if recorder and stopped: recorder.process_finished(process)
         native_workspace.record(work,confirmed=bool(stopped),
             phase='exited' if process is not None and stopped else 'not-started' if stopped else 'cleanup-unconfirmed',

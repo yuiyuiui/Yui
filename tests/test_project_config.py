@@ -36,6 +36,27 @@ class ProjectConfigTests(unittest.TestCase):
         self.assertEqual(Path(receipt['path']),path/project_config.NAME)
         return path,receipt['configuration']
 
+    def test_lean_process_limit_is_positive_and_frozen_without_rewriting_old_projects(self):
+        path,config=self.project('lean-processes')
+        self.assertEqual(config['lean'].pop('max_processes'),5)
+        original=json.dumps(config,indent=4)
+        file=path/project_config.NAME
+        file.write_text(original)
+        self.assertEqual(project_config.open_project(path),config)
+        for limit in (5,2):
+            if limit==2:
+                config['lean']['max_processes']=limit
+                file.write_text(json.dumps(config))
+            result=self.invoke('prepare',path/'proof.md','--track','nl0','--target','Every n equals itself.')
+            job=json.loads((Path(result['runs'][0])/'job.json').read_bytes())
+            frozen=json.loads(project_config.for_run(job).read_bytes())
+            self.assertEqual(frozen['lean']['max_processes'],limit)
+            if limit==5:self.assertEqual(file.read_text(),original)
+        for value in (0,-1,True,False,None,2.5,2.0,'2'):
+            config['lean']['max_processes']=value
+            with self.subTest(value=value),self.assertRaisesRegex(ValueError,'lean.max_processes'):
+                project_config.validate(config)
+
     def test_optional_first_limits_keep_old_project_and_frozen_settings(self):
         path,config=self.project('limits')
         limits=config['timeouts']

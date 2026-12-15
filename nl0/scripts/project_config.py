@@ -84,6 +84,14 @@ def set_groups(config, profiles):
     config['phase_models']['nl0_to_lean'] = dict(profiles['lean'])
 
 
+def lean_process_limit(lean):
+    # Older projects omit this setting. Resolve it without rewriting their files.
+    value = lean.get('max_processes', 5)
+    if type(value) is not int or value <= 0:
+        raise ValueError('lean.max_processes must be a positive integer')
+    return value
+
+
 def validate(config):
     import concurrency
     from runtime_config import time_limit, validate_profile
@@ -114,8 +122,9 @@ def validate(config):
         if limits.get(initial) is not None and limits[cap] is not None and limits[initial] > limits[cap]:
             raise ValueError(f'{initial} cannot exceed {cap}')
     beats = config['lean'].get('max_heartbeats')
-    if set(config['lean']) != {'max_heartbeats'} or type(beats) is not int or beats <= 0:
+    if set(config['lean']) - {'max_heartbeats','max_processes'} or type(beats) is not int or beats <= 0:
         raise ValueError('lean.max_heartbeats must be a positive integer')
+    lean_process_limit(config['lean'])
     policy = config['owner_observation']
     interval = policy.get('interval_seconds')
     default_policy = factory['owner_observation']
@@ -174,6 +183,7 @@ def open_project(directory, *, profiles=None, model_overrides=None, workers=None
 
 def effective(config, profiles, workers, seconds):
     result = deepcopy(config)
+    result['lean']['max_processes'] = lean_process_limit(config['lean'])
     set_groups(result, profiles)
     result['max_concurrency'] = workers
     result['timeouts']['case_seconds'] = seconds

@@ -16,6 +16,7 @@ from execution_state import STALE_HEARTBEAT_SECONDS, pending_launches
 BLOCKER_ACTIONS = {
     'QUEUED': 'Wait for the controller to claim the task.',
     'WAITING_FOR_MODEL_SLOT': 'Wait for a shared model slot.',
+    'WAITING_FOR_LEAN_SLOT': 'Wait for a local Lean process slot in this run.',
     'WAITING_FOR_HELPER': 'Resume the parent and collect the first ready helper.',
     'LEAN_CHECKING': 'Wait for the recorded Lean check to finish.',
     'REMOTE_RETRY_WAIT': 'Retry the same session after the recorded delay.',

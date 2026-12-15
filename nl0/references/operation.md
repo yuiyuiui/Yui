@@ -143,6 +143,13 @@ by default the explicitly requested cases may run concurrently. The author, glob
 remain serial within each case. Python controllers occupy no model slot.
 Backend/account limits may lower observed concurrency; retain actual outcomes.
 
+`lean.max_processes` limits concurrent native Lean checks within one run.
+It accepts a positive integer and defaults to 5 for new and older projects.
+Independent runs each have their own limit. Lean's thread count and the model
+budget are independent of this setting. A task in `WAITING_FOR_LEAN_SLOT`
+can be cancelled and still consumes stage and case time. Its per-call
+compiler timeout starts after admission.
+
 ## Local output ownership
 
 Default permanent output is `<problem-directory>/rigorous-proof/<run-id>/`:

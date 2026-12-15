@@ -299,6 +299,11 @@ def inspect(directory):
 
 class Recorder:
     def __init__(self, root, case_id, configuration, *, phase='proof', time_budget_seconds=None, absolute_deadline=None):
+        import project_config
+        lean = json.loads(project_config.source().read_bytes())['lean']
+        limit = project_config.lean_process_limit(lean)
+        self._lean_slots = threading.BoundedSemaphore(limit)
+        self._lean_capacity = limit
         self.retained_stages = []
         self.resource_cleanup_errors = []
         self.root = Path(root).resolve(); self.root.mkdir(parents=True, exist_ok=True)
@@ -326,7 +331,7 @@ class Recorder:
             'started_at_utc':started_utc.isoformat(),'updated_at_utc': now(), 'controller_heartbeat_at_utc': now(),
             'controller': {**owner, 'ppid': os.getppid(), 'state': 'RUNNING'}, 'phase': phase,
             'bindings': {}, 'model': {'id':profile['id'],'effort':profile['reasoning_effort'],'speed':profile['speed']}, 'model_selection':profile,
-            'concurrency': {**configuration, 'active_model_stages':0,'observed_peak_model_stages':0,
+            'concurrency': {**configuration, 'lean_max_processes':limit, 'active_model_stages':0,'observed_peak_model_stages':0,
                 'roles': {}, 'proof_limit_scope': 'Auto uses the current R/T node count; explicit N caps each separate phase'},
             'tasks': {}, 'processes': {}, 'usage': {},
             'cancellation': {'requests':[], 'cleanup':'NOT_REQUESTED'}, 'result': {'status':'RUNNING'}}
@@ -460,6 +465,38 @@ class Recorder:
 
     def activity(self, key, activity):
         if key is not None: self.task(key, activity=activity, last_activity_at_utc=now())
+
+    @contextlib.contextmanager
+    def lean_slot(self, task):
+        """Admit one native call, including checks outside model slots."""
+        from lean_timeout_policy import stage_remaining
+        def retain():
+            # An unconfirmed child still owns this permit. Other slots remain usable.
+            nonlocal acquired
+            with self.lock:
+                self._lean_capacity -= 1
+            acquired = False
+
+        acquired = self._lean_slots.acquire(blocking=False)
+        try:
+            if not acquired:
+                self.activity(task, 'WAITING_FOR_LEAN_SLOT')
+                try:
+                    while not acquired:
+                        self.check(task)
+                        delay = self.remaining(.1)
+                        left = stage_remaining()
+                        if not self._lean_capacity:
+                            raise LaunchBlocked('No Lean slot has confirmed process cleanup')
+                        acquired = self._lean_slots.acquire(timeout=min(delay, left) if left is not None else delay)
+                finally:
+                    self.activity(task, 'CONTROLLER_CHECK')
+            self.check(task)
+            stage_remaining()
+            yield retain
+        finally:
+            if acquired:
+                self._lean_slots.release()
 
     def model_configuration(self, role, configuration):
         with self.lock:

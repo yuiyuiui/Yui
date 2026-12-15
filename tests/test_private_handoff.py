@@ -17,6 +17,7 @@ import ir
 import local_helpers
 import model_pilot
 import private_handoff as handoff
+import project_config
 import proof_obligations as obligations
 from controller_common import write
 
@@ -42,6 +43,13 @@ class HandoffStaticTests(unittest.TestCase):
 
 
 class PrivateHandoffTests(unittest.TestCase):
+    def lean_limit(self,limit):
+        config=ir.load(project_config.template())
+        config['lean']['max_processes']=limit
+        path=self.root/project_config.NAME
+        write(path,config)
+        return project_config.use(path)
+
     def setUp(self):
         storage=tempfile.TemporaryDirectory();self.addCleanup(storage.cleanup)
         self.root=Path(storage.name).resolve()
@@ -287,6 +295,44 @@ class PrivateHandoffTests(unittest.TestCase):
         self.assertEqual(recorder.state['tasks'][key]['state'],'CANCELLED')
         self.assertEqual(stage.budget.report()['active_model_stages'],0)
 
+    def test_private_declarations_share_the_parent_lean_limit(self):
+        for limit in (1,2):
+            with self.subTest(limit=limit),self.lean_limit(limit):
+                recorder=execution_state.Recorder(self.root/f'run-{limit}','proof',concurrency.resolve(2))
+                self.addCleanup(recorder.close,'FINISHED')
+                parent=self.scheduled_stage(f'parent-{limit}',recorder,2)
+                ready=threading.Barrier(3,timeout=30)
+                native,register=ir.run_lean,recorder.register_process
+                counts=[]
+
+                def together(*args,**kwargs):
+                    ready.wait()
+                    return native(*args,**kwargs)
+
+                def observe(*args,**kwargs):
+                    result=register(*args,**kwargs)
+                    with recorder.lock:
+                        counts.append(sum(p.poll() is None for p in recorder._handles.values()))
+                    return result
+
+                with execution_state.activate(recorder,'T001'),parent.budget,parent.helper_work:
+                    first=parent.dispatch('check_transition',{'proof':'exact Nat.zero'})
+                    # Stop after the real declaration checks, before any private model call.
+                    with patch.object(obligations,'start_worker',side_effect=RuntimeError('fixture stop')) as worker, \
+                            patch.object(ir,'run_lean',side_effect=together), \
+                            patch.object(recorder,'register_process',side_effect=observe):
+                        batch=parent.dispatch('dispatch_helpers',{'candidate':first['candidate'],
+                            'obligations':[self.helper(),self.helper('True ∧ True')]})
+                        main=parent.dispatch('check_transition',{'proof':'exact True.intro'})
+                        for sid in batch['task_ids']:
+                            result=parent.helper_work.jobs[sid][2].result(timeout=60)
+                            self.assertTrue(ir.native_succeeded(ir.load(result.parent/'declaration-check.json')))
+                    self.assertEqual(main['status'],'LOCAL-PROOF-CHECKED')
+                    self.assertEqual(worker.call_count,2)
+                    self.assertEqual((len(counts),max(counts)),(3,limit))
+                    self.assertEqual(recorder.state['concurrency']['observed_peak_model_stages'],1)
+                    self.assertTrue(all(p.poll() is not None for p in recorder._handles.values()))
+
     def test_one_slot_wait_resumes_the_same_native_author(self):
         from native_fixture import NativeFixture
 
@@ -304,26 +350,28 @@ class PrivateHandoffTests(unittest.TestCase):
                 fixture.message(handler,number,'Waiting for the helper.')
                 return
             elif number==4:
+                self.assertEqual(ir.load(stage.logs/'helper-wait.json')['status'],'WAITING')
                 code=call('submit_transition',proof='exact True.intro')
+            elif number==5:
+                self.assertEqual(ir.load(stage.logs/'helper-wait.json')['status'],'RESUMED')
+                code=call('collect_helper',task_id=next(iter(stage.helper_work.jobs)))
+            elif number==6:
+                helper=local_helpers.callable_helper(stage,stage.local_helpers[0])
+                code=call('submit_transition',proof='exact '+helper['application'])
             else:
                 raise AssertionError('Unexpected extra model request')
             fixture.code(handler,number,code)
 
-        with NativeFixture(self.root/'native-wait',responder=respond) as fixture:
+        with self.lean_limit(1),NativeFixture(self.root/'native-wait',responder=respond) as fixture:
             fixture.stage.release_resources('USER_CANCELLED')
             stage=self.scheduled_stage('waiting-parent',fixture.recorder,1)
             fixture.stage=stage
-
-            def deliver_in_slot(request,budget):
-                with budget:
-                    self.assertEqual(ir.load(stage.logs/'helper-wait.json')['status'],'WAITING')
-                    return request
-
-            with patch.object(obligations,'deliver',side_effect=deliver_in_slot):
-                fixture.start()
-                fixture.wait(seconds=40)
+            self.assertEqual(fixture.recorder.state['concurrency']['lean_max_processes'],1)
+            fixture.start()
+            fixture.wait(seconds=90)
             self.assertEqual(fixture.failures,[])
             self.assertEqual(fixture.outcomes[0][0]['status'],'ACCEPTED')
+            self.assertEqual(len(stage.local_helpers),1)
             checkpoint=ir.load(stage.logs/'helper-wait.json')
             self.assertEqual(checkpoint['status'],'RESUMED')
             self.assertEqual(checkpoint['thread_id'],stage.thread_id)
