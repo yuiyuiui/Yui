@@ -35,7 +35,8 @@ class ReviewControllerTests(unittest.TestCase):
 
     def test_packet_and_global_inputs_do_not_include_author_material(self):
         ids={x['id'] for x in json.loads((self.out/'global/inputs.json').read_text())['inputs']}
-        self.assertEqual(ids,{'problem.md','spec.json','nl0.json','signature-evidence.json','global-overview.json'})
+        self.assertEqual(ids,{'problem.md','spec.json','nl0.json','signature-evidence.json',
+                              'global-overview.json','review-selection.json'})
         for job in self.plan['jobs'][1:]:
             ids={x['id'] for x in json.loads((self.out/job['id']/'inputs.json').read_text())['inputs']}
             self.assertEqual(ids,{'packet.json'})
@@ -65,8 +66,15 @@ class ReviewControllerTests(unittest.TestCase):
             target=self.root/f'global-control-{index}';target.mkdir()
             def fake_run(campaign,timeout,budget=None):
                 # Synthetic row shapes only; no mathematical review/model occurs.
-                self.assertEqual((campaign/'global/prompt.txt').read_text(),a.GLOBAL)
-                self.assertEqual([j['id'] for j in a.json.loads((campaign/'campaign.json').read_text())['jobs']],['global'])
+                prompt=(campaign/'global/prompt.txt').read_text()
+                self.assertTrue(prompt.startswith(a.GLOBAL))
+                self.assertIn('review-selection.json',prompt[len(a.GLOBAL):])
+                self.assertIn('required_scopes',prompt[len(a.GLOBAL):])
+                jobs=json.loads((campaign/'campaign.json').read_text())['jobs']
+                self.assertEqual([j['id'] for j in jobs],['global'])
+                selection=json.loads((campaign/'global/review-selection.json').read_text())
+                self.assertEqual(selection['required_scopes'],jobs[0]['required_scopes'])
+                self.assertIn('target',selection['required_scopes'])
                 view=json.loads((campaign/'global/global-overview.json').read_text())
                 self.assertEqual('H002' in view['inventory']['graph_H_ids'],verdict=='PASS')
                 self.assertEqual(view['inventory']['unused_original_hypotheses'],['H002'] if verdict=='PASS' else [])

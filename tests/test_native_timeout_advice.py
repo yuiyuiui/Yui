@@ -43,7 +43,7 @@ class NativeTimeoutAdviceTests(unittest.TestCase):
     def setUp(self):
         self.temp=tempfile.TemporaryDirectory(prefix='native-timeout-advice-')
         self.addCleanup(self.temp.cleanup)  # Close registered recorders before removing their logs.
-        self.root=Path(self.temp.name);self.stages=[]
+        self.root=Path(self.temp.name).resolve();self.stages=[]
         for name in ('source.json','contract.json'):
             shutil.copyfile(harness_support.FIXTURES/'lean/examples/case1_norm_sup'/name,
                             self.root/name)

@@ -388,7 +388,7 @@ class JobEntryTests(unittest.TestCase):
         self.assertEqual(result,expected);self.assertEqual(runner.call_count,1);legacy.assert_not_called()
         self.assertIs(runner.call_args.args[1],serial);self.assertIs(runner.call_args.args[2],local)
         self.assertEqual(runner.call_args.kwargs,{'restored':None,'prior':[],'initial_issues':None,
-                                                 'sessions':None,'route_graph':True})
+                                                 'sessions':None,'route_graph':True,'derived':False})
 
     def test_first_pass_policy_stops_after_actual_first_nonpass(self):
         job=self.job(policy='first-pass')
