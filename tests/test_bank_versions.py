@@ -14,7 +14,17 @@ import strategy_bank as bank
 SOURCE = {'lean_version': '4.32.2',
           'mathlib_commit': '905b95818eb32af7874a58b427f50c1711a5e96c',
           'basis': 'historical_configuration'}
-VERSIONS = (SOURCE['lean_version'], '0.0.1', '99.0.0', 'NOT_SELECTED', None)
+SOURCE_435 = {'lean_version': '4.35.0',
+              'mathlib_commit': '56a005855ea17e0b0958f73ec801ae140b0a1679',
+              'basis': 'historical_configuration'}
+UPDATED_SOURCES = {
+    'ST004': [SOURCE, SOURCE_435],
+    'ST017': [SOURCE, SOURCE_435],
+    'ST020': [SOURCE, SOURCE_435],
+    'ST027': [SOURCE_435],
+    'ST028': [SOURCE_435],
+}
+VERSIONS = (SOURCE['lean_version'], SOURCE_435['lean_version'], '0.0.1', '99.0.0', 'NOT_SELECTED', None)
 
 
 class CrossVersionReferences(unittest.TestCase):
@@ -37,9 +47,11 @@ class CrossVersionReferences(unittest.TestCase):
         self.assertTrue(reply['usage_notice'])
 
     def test_every_card_is_listed_and_readable_for_old_new_unlisted_and_no_lean(self):
-        for name, root, count in (('basis', bank.BASIS_BANK, 5), ('lean', bank.BANK, 17)):
+        for name, root, count in (('basis', bank.BASIS_BANK, 5), ('lean', bank.BANK, 19)):
             expected = {c['id'] for c in json.loads((root/'strategies.json').read_text())}
             self.assertEqual(len(expected), count)
+            if name == 'lean':
+                self.assertTrue(UPDATED_SOURCES.keys() <= expected)
             for version in VERSIONS:
                 with self.subTest(bank=name, version=version):
                     stage = self.stage(name, version)
@@ -48,13 +60,13 @@ class CrossVersionReferences(unittest.TestCase):
                     self.assertEqual({c['id'] for c in reply['catalog']}, expected)
                     self.assert_reference(reply)
                     for row in reply['catalog']:
-                        self.assertEqual(row['reference_environments'], [SOURCE])
+                        self.assertEqual(row['reference_environments'], UPDATED_SOURCES.get(row['id'], [SOURCE]))
                     for identifier in sorted(expected):
                         read = bank.consult(stage, {'bank': name, 'ids': [identifier]})
                         self.assertEqual(read['status'], 'cards', read)
                         self.assert_reference(read)
                         self.assertEqual([c['id'] for c in read['cards']], [identifier])
-                        self.assertEqual(read['cards'][0]['reference_environments'], [SOURCE])
+                        self.assertEqual(read['cards'][0]['reference_environments'], UPDATED_SOURCES.get(identifier, [SOURCE]))
 
     def test_reference_lookup_never_selects_or_queries_a_native_environment(self):
         stage = self.stage('basis', None)
@@ -95,7 +107,7 @@ class CrossVersionReferences(unittest.TestCase):
                 reply = bank.native_timeout_feedback(failure, version, frozen)
                 self.assertEqual(reply['status'], 'ADVICE_DELIVERED', reply)
                 self.assert_reference(reply)
-                self.assertEqual(reply['strategy']['card']['reference_environments'], [SOURCE])
+                self.assertEqual(reply['strategy']['card']['reference_environments'], UPDATED_SOURCES['ST020'])
                 self.assertEqual(failure['exit_code'], 124)
                 self.assertTrue(failure['timed_out'])
 

@@ -1,6 +1,6 @@
 {
   "version": 3,
-  "source_sha256": "a3a30fe417ad1af7f72d68cb3b5f48a5358a27a6f3f09b7da8827d19e3721569",
+  "source_sha256": "0561c500c59aa2be4d984ba39a34801fe571de6595264652584098e8ed0327eb",
   "metadata": {
     "ST001": {
       "title": "Transport a relation through an explicit conversion",
@@ -92,17 +92,20 @@
       "sha256": "06bf0ff1f46f1ba1a99905685b2ee0f284bb9f589910520d317d13fdbe42c342"
     },
     "ST004": {
-      "title": "Expose a suitable algebraic form before automation",
-      "revision": 4,
+      "title": "Reduce a failed arithmetic step to an elementary relation",
+      "revision": 5,
       "family": "calculation",
-      "obstacle": "Arithmetic automation cannot match the current expression to its supported form.",
+      "obstacle": "`linarith` failed or a sign lemma is missing.",
       "domains": [
         "algebra"
       ],
       "tags": [
         "algebra",
         "normalization",
-        "coercion"
+        "coercion",
+        "linarith",
+        "ring",
+        "sign"
       ],
       "preconditions": [
         "expressions_well_typed"
@@ -115,11 +118,16 @@
           "lean_version": "4.32.2",
           "mathlib_commit": "905b95818eb32af7874a58b427f50c1711a5e96c",
           "basis": "historical_configuration"
+        },
+        {
+          "lean_version": "4.35.0",
+          "mathlib_commit": "56a005855ea17e0b0958f73ec801ae140b0a1679",
+          "basis": "historical_configuration"
         }
       ],
       "status": "GENERAL_GUIDANCE",
       "path": "cards/ST004.json",
-      "sha256": "8de0e958f9850ae8529508f983ad58413ecead41644d70cdd96974659b296e4a"
+      "sha256": "48ce92846d2319a5d9b5f21e26cc327fb9bd5f3006b1db50e977bed1ed0b949c"
     },
     "ST005": {
       "title": "Separate approximation from passage to a limit",
@@ -362,17 +370,22 @@
       "sha256": "f43a2533eaa1b1ea07d6cea45c7a3b11e91340928eb2b774c2f9b992f6bdf23b"
     },
     "ST017": {
-      "title": "Inspect the pinned library signature before integration",
-      "revision": 4,
+      "title": "Check the actual receiver and the next explicit binder",
+      "revision": 5,
       "family": "representation",
-      "obstacle": "A remembered library call does not match its actual type or required instances.",
+      "obstacle": "`Unknown identifier`, `Invalid field` or `Application type mismatch`.",
       "domains": [
         "general"
       ],
       "tags": [
         "API",
         "typeclass",
-        "version"
+        "version",
+        "invalid field",
+        "unknown identifier",
+        "application type mismatch",
+        "explicit binder",
+        "dot notation"
       ],
       "preconditions": [
         "pinned_version_known"
@@ -385,11 +398,16 @@
           "lean_version": "4.32.2",
           "mathlib_commit": "905b95818eb32af7874a58b427f50c1711a5e96c",
           "basis": "historical_configuration"
+        },
+        {
+          "lean_version": "4.35.0",
+          "mathlib_commit": "56a005855ea17e0b0958f73ec801ae140b0a1679",
+          "basis": "historical_configuration"
         }
       ],
       "status": "GENERAL_GUIDANCE",
       "path": "cards/ST017.json",
-      "sha256": "b50d0607771deac2c72b4b1798a7d9e94bf5d1be579320951958c44746df6247"
+      "sha256": "aa1dda91c31c0351ad402bc2823219090278da01aa16cf88742ea31ced54ba8c"
     },
     "ST018": {
       "title": "Separate execution health from proof outcome",
@@ -452,10 +470,10 @@
       "sha256": "a901f826595737d123600463892647499b1b97937779b2efb4ff6a0c9f7b7820"
     },
     "ST020": {
-      "title": "Localize native timeouts before expanding proof search",
-      "revision": 4,
+      "title": "Localize expensive elaboration before retrying",
+      "revision": 5,
       "family": "execution",
-      "obstacle": "A recorded native Lean resource limit prevents a candidate from returning useful proof feedback.",
+      "obstacle": "Native wall timeout, global heartbeat exhaustion or slow `isDefEq`.",
       "domains": [
         "general"
       ],
@@ -465,7 +483,10 @@
         "definitional_equality",
         "type_inference",
         "automation",
-        "composition"
+        "composition",
+        "isDefEq",
+        "forward construction",
+        "typed intermediate"
       ],
       "preconditions": [
         "native_resource_failure_recorded",
@@ -482,11 +503,16 @@
           "lean_version": "4.32.2",
           "mathlib_commit": "905b95818eb32af7874a58b427f50c1711a5e96c",
           "basis": "historical_configuration"
+        },
+        {
+          "lean_version": "4.35.0",
+          "mathlib_commit": "56a005855ea17e0b0958f73ec801ae140b0a1679",
+          "basis": "historical_configuration"
         }
       ],
       "status": "GENERAL_GUIDANCE",
       "path": "cards/ST020.json",
-      "sha256": "275e0b3614df3a969d36155e04bfa5bf5c925923a8a6ddd601cad90aac8ba497"
+      "sha256": "f9545d02af056609a2529d1b42a2cbf4a594ab4ba5590c15aaa70f0226b624be"
     },
     "ST026": {
       "title": "Share a checked low-level component across actual consumers",
@@ -520,6 +546,72 @@
       "status": "GENERAL_GUIDANCE",
       "path": "cards/ST026.json",
       "sha256": "352ef2689358d55a9808645a9d7595534b6a571061cd8ee6f796d26de2525969"
+    },
+    "ST027": {
+      "title": "Match the expression before rewriting",
+      "revision": 1,
+      "family": "representation",
+      "obstacle": "Tactic `rewrite` failed or `simpa` reports `Type mismatch: After simplification`.",
+      "domains": [
+        "general"
+      ],
+      "tags": [
+        "rewrite failed",
+        "rw",
+        "simpa",
+        "change",
+        "congrArg",
+        "funext"
+      ],
+      "preconditions": [
+        "target_and_rule_visible"
+      ],
+      "contraindications": [
+        "unproved_bridge_used_as_definition"
+      ],
+      "reference_environments": [
+        {
+          "lean_version": "4.35.0",
+          "mathlib_commit": "56a005855ea17e0b0958f73ec801ae140b0a1679",
+          "basis": "historical_configuration"
+        }
+      ],
+      "status": "GENERAL_GUIDANCE",
+      "path": "cards/ST027.json",
+      "sha256": "289b391ac4e58839a4d4630e2138d142d5fd83ce5c1b7b53bc809dac6193c638"
+    },
+    "ST028": {
+      "title": "Separate notation, unresolved types and missing instances",
+      "revision": 1,
+      "family": "representation",
+      "obstacle": "`failed to synthesize`, `typeclass instance problem is stuck` or timeout at `typeclass`.",
+      "domains": [
+        "general"
+      ],
+      "tags": [
+        "typeclass",
+        "synthInstance",
+        "LE Type",
+        "metavariable",
+        "notation",
+        "stuck"
+      ],
+      "preconditions": [
+        "instance_goal_visible"
+      ],
+      "contraindications": [
+        "adding_unsupported_instance"
+      ],
+      "reference_environments": [
+        {
+          "lean_version": "4.35.0",
+          "mathlib_commit": "56a005855ea17e0b0958f73ec801ae140b0a1679",
+          "basis": "historical_configuration"
+        }
+      ],
+      "status": "GENERAL_GUIDANCE",
+      "path": "cards/ST028.json",
+      "sha256": "4a94d0ef2778d2bd7965977b6996fde1674245f15bd48043d18a37018825540b"
     }
   },
   "postings": {
@@ -530,7 +622,9 @@
       "ST008",
       "ST014",
       "ST017",
-      "ST026"
+      "ST026",
+      "ST027",
+      "ST028"
     ],
     "tag:conversion": [
       "ST001"
@@ -558,6 +652,15 @@
       "ST004"
     ],
     "tag:coercion": [
+      "ST004"
+    ],
+    "tag:linarith": [
+      "ST004"
+    ],
+    "tag:ring": [
+      "ST004"
+    ],
+    "tag:sign": [
       "ST004"
     ],
     "family:analysis": [
@@ -638,9 +741,25 @@
       "ST017"
     ],
     "tag:typeclass": [
-      "ST017"
+      "ST017",
+      "ST028"
     ],
     "tag:version": [
+      "ST017"
+    ],
+    "tag:invalid field": [
+      "ST017"
+    ],
+    "tag:unknown identifier": [
+      "ST017"
+    ],
+    "tag:application type mismatch": [
+      "ST017"
+    ],
+    "tag:explicit binder": [
+      "ST017"
+    ],
+    "tag:dot notation": [
       "ST017"
     ],
     "family:execution": [
@@ -680,6 +799,15 @@
     "tag:composition": [
       "ST020"
     ],
+    "tag:isdefeq": [
+      "ST020"
+    ],
+    "tag:forward construction": [
+      "ST020"
+    ],
+    "tag:typed intermediate": [
+      "ST020"
+    ],
     "tag:reusable_component": [
       "ST026"
     ],
@@ -691,6 +819,39 @@
     ],
     "tag:bounded_automation": [
       "ST026"
+    ],
+    "tag:rewrite failed": [
+      "ST027"
+    ],
+    "tag:rw": [
+      "ST027"
+    ],
+    "tag:simpa": [
+      "ST027"
+    ],
+    "tag:change": [
+      "ST027"
+    ],
+    "tag:congrarg": [
+      "ST027"
+    ],
+    "tag:funext": [
+      "ST027"
+    ],
+    "tag:synthinstance": [
+      "ST028"
+    ],
+    "tag:le type": [
+      "ST028"
+    ],
+    "tag:metavariable": [
+      "ST028"
+    ],
+    "tag:notation": [
+      "ST028"
+    ],
+    "tag:stuck": [
+      "ST028"
     ]
   }
 }

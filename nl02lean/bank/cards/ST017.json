@@ -1,7 +1,7 @@
 {
   "id": "ST017",
-  "revision": 4,
-  "title": "Inspect the pinned library signature before integration",
+  "revision": 5,
+  "title": "Check the actual receiver and the next explicit binder",
   "family": "representation",
   "domains": [
     "general"
@@ -9,9 +9,14 @@
   "tags": [
     "API",
     "typeclass",
-    "version"
+    "version",
+    "invalid field",
+    "unknown identifier",
+    "application type mismatch",
+    "explicit binder",
+    "dot notation"
   ],
-  "obstacle": "A remembered library call does not match its actual type or required instances.",
+  "obstacle": "`Unknown identifier`, `Invalid field` or `Application type mismatch`.",
   "preconditions": [
     "pinned_version_known"
   ],
@@ -19,26 +24,31 @@
     "guessed_library_signature"
   ],
   "procedure": [
-    "Search the pinned source for the needed statement shape.",
-    "Read the full type, parameters and instances; check a minimal application in the intended context.",
-    "Supply difficult parameters explicitly and integrate the checked application into the larger proof."
+    "Check the receiver type and pinned signature. A proof in a data slot suggests a skipped explicit argument.",
+    "Try the fully qualified declaration with explicit arguments. Dot notation can insert the receiver after other binders.",
+    "Compare the remaining argument types in order, including coercions and the direction of an inequality. If the declaration is absent, search by statement or compose verified smaller lemmas."
   ],
-  "verification": "Compile the application under the actual project pins and retain the observed type.",
-  "positive_example": "Check an implicit parameter explicitly before integrating a library call.",
-  "negative_example": "Guess an argument order from a theorem name or a different library version.",
+  "verification": "Check one typed application and then its use at the original goal.",
+  "positive_example": "For h : ∀ n : ℕ, 0 < n → P n and hn : 0 < k, use h k hn.",
+  "negative_example": "Passing hn first cannot fill the natural-number binder. A mismatched type alone does not identify the cause.",
   "status": "GENERAL_GUIDANCE",
   "evidence": [
     {
-      "kind": "design_rule",
-      "path": "rule.md",
-      "sha256": "2b50eb5fe276445bdcc8a7b5871ad7cf273a745903d9d224fcadb8d0d14674c5",
-      "note": "Editorially generalized guidance under this maintenance policy; no independent effectiveness result or proof acceptance is claimed."
+      "kind": "generalized_observation",
+      "path": "evidence/implementation-repairs.md",
+      "sha256": "012dd6cfc2c791a7be7de8fbf23700a0d56110b09ec20037ccba19fb444857bd",
+      "note": "Missing explicit arguments and unexpected receivers recurred. The error text is a diagnostic clue only."
     }
   ],
   "reference_environments": [
     {
       "lean_version": "4.32.2",
       "mathlib_commit": "905b95818eb32af7874a58b427f50c1711a5e96c",
+      "basis": "historical_configuration"
+    },
+    {
+      "lean_version": "4.35.0",
+      "mathlib_commit": "56a005855ea17e0b0958f73ec801ae140b0a1679",
       "basis": "historical_configuration"
     }
   ]

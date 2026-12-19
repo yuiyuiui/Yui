@@ -1,0 +1,49 @@
+{
+  "id": "ST028",
+  "revision": 1,
+  "title": "Separate notation, unresolved types and missing instances",
+  "family": "representation",
+  "domains": [
+    "general"
+  ],
+  "tags": [
+    "typeclass",
+    "synthInstance",
+    "LE Type",
+    "metavariable",
+    "notation",
+    "stuck"
+  ],
+  "obstacle": "`failed to synthesize`, `typeclass instance problem is stuck` or timeout at `typeclass`.",
+  "preconditions": [
+    "instance_goal_visible"
+  ],
+  "contraindications": [
+    "adding_unsupported_instance"
+  ],
+  "procedure": [
+    "For `LE Type` check notation scopes. For `?m` pin input types. Preserve instance data with `let`. Isolate costly searches.",
+    "Compare an ambiguous notation with a fully named type. Give the offending expression a type or supply the hidden parameter by name.",
+    "For a concrete class goal, use only available evidence. A proof-valued instance may use `have` or `haveI`. If the goal depends on the specific instance data s, prefer a transparent `let _ : C α := s`. A missing premise needs a proof.",
+    "If the diagnostic names the typeclass heartbeat limit, isolate that search and try an explicit witness. Use ST020 for a broader native resource failure."
+  ],
+  "verification": "Recheck the small application and then the full goal. A disappearing diagnostic alone does not certify the proof.",
+  "positive_example": "If `ℝ≥0` was intended as the nonnegative real type, check whether spelling `NNReal` restores the intended parse.",
+  "negative_example": "Do not add an order on types to repair a parse. An opaque local instance can also hide the ordering used by the target.",
+  "status": "GENERAL_GUIDANCE",
+  "evidence": [
+    {
+      "kind": "generalized_observation",
+      "path": "evidence/implementation-repairs.md",
+      "sha256": "012dd6cfc2c791a7be7de8fbf23700a0d56110b09ec20037ccba19fb444857bd",
+      "note": "Disambiguating notation removed some unexpected class goals. Missing evidence and search limits require separate checks."
+    }
+  ],
+  "reference_environments": [
+    {
+      "lean_version": "4.35.0",
+      "mathlib_commit": "56a005855ea17e0b0958f73ec801ae140b0a1679",
+      "basis": "historical_configuration"
+    }
+  ]
+}
