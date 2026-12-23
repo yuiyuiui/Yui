@@ -36,7 +36,7 @@ def qualification(result):
     """Identity/input/health qualification is separate from usage completeness."""
     exposure=result.get('exposure', {})
     expected_model=result.get('model') or __import__('runtime_config').model_profile(result.get('mode'))['id']
-    native=(exposure.get('status')=='NATIVE-CODEX-CONTEXT-CHECK-PASSED'
+    native=(__import__('native_client').context_passed(exposure,result.get('transport'))
             and exposure.get('configured_model')==expected_model and not exposure.get('errors'))
     identity=native
     health=result.get('execution_health','UNVERIFIED')
@@ -168,7 +168,7 @@ def known_transport_recovery(result, *, archived=None):
                     return True
             except (OSError,ValueError,KeyError,TypeError):continue
         return False
-    if result.get('transport')!='native-codex-stdio-v1':return False
+    if result.get('transport') not in {'native-codex-stdio-v1',*__import__('acp_client').TRANSPORTS.values()}:return False
     for row in faults:
         if row.get('kind')!='NATIVE_PROVIDER_ERROR':return False
         details=row.get('details')
@@ -219,7 +219,7 @@ def inspect(directory):
         faults=[{'kind':'NATIVE_PROVIDER_ERROR','details':row.get('error'),'native_will_retry':row.get('native_will_retry',False)} for row in read_rows(root/'native-errors.jsonl')]
         faults.extend({'kind':'CARRIER_READER_ERROR','details':row.get('message')} for row in read_rows(root/'carrier-reader-errors.jsonl'))
         return {'status':'FAULT' if faults else 'NO_RECORDED_FAULT','faults':faults,'uncertainty':[],
-            'scope':'Native Codex error and stdio-reader events; HTTP transport and actual service tier are not intercepted.'}
+            'scope':'Native carrier error and stdio-reader events; HTTP transport and actual service tier are not intercepted.'}
     return {'status':'UNVERIFIED','faults':[],
             'uncertainty':[{'kind':'NATIVE_RECORD_MISSING'}],
             'scope':'A current native-client record is required for execution health.'}

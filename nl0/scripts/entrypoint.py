@@ -9,13 +9,16 @@ from controller_common import CORE, write
 from runtime_config import validate_profile, auth_home
 import jobs
 import project_config
+import local_config
 
 
 def parsers(commands):
     init=commands.add_parser('init-config',help='Create or read a project-local yui-config.json without starting a job')
     init.add_argument('directory',type=Path)
+    init.add_argument('--carrier',choices=local_config.rules.CARRIERS)
     for name in ('prepare','run'):
         p=commands.add_parser(name,help='Organize arbitrary supplied proof(s); outputs stay beside each problem')
+        p.add_argument('--carrier',choices=local_config.rules.CARRIERS)
         p.add_argument('problems',nargs='+',type=Path)
         p.add_argument('--project-dir',type=Path,help='Explicit project directory for yui-config.json (otherwise reuse the nearest project file)')
         p.add_argument('--track',choices=sorted(jobs.TRACKS),required=True)
@@ -130,6 +133,9 @@ def proof_workers(args, default='auto'):
 
 def preflight_profiles(job):
     """Use the carrier's actual local model metadata; never guess availability."""
+    if job.get('native_components',{}).get('carrier') in ('agy','opencode'):
+        # ACP advertises and verifies the selected model on each live session.
+        return
     path=auth_home()/'models_cache.json'
     if not path.is_file():raise ValueError('No local backend model metadata; refresh authenticated Codex models first')
     available={row['slug']:row for row in json.loads(path.read_text()).get('models',[])}
@@ -153,11 +159,12 @@ def preflight_profiles(job):
 
 
 def launch(prepared, *, detached=False, case_concurrency=None):
-    for job in prepared:jobs.validate(job);preflight_profiles(job)
-    from runtime_config import verify, use_environment
+    from runtime_config import verify
     for job in prepared:
-        selected = job['lean_environment']
-        with use_environment(selected):verify()
+        jobs.validate(job)
+        with jobs.scientific_context(job):
+            preflight_profiles(job)
+            verify()
     if detached:
         from owner_observation import handoff
         import runtime_snapshot
@@ -194,8 +201,8 @@ def launch(prepared, *, detached=False, case_concurrency=None):
 
 def dispatch(args):
     if args.command=='init-config':
-        config=project_config.open_project(args.directory)
-        return {'path':str(args.directory.resolve()/project_config.NAME),'configuration':config}
+        config=project_config.open_project(args.directory,carrier=args.carrier)
+        return {'path':str(project_config.project_file(args.directory)),'configuration':config}
     if args.command in {'process-diagnose','process-decision'}:
         import process_recovery
         return (process_recovery.diagnose(args.run,args.incident) if args.command=='process-diagnose'
@@ -273,7 +280,7 @@ def dispatch(args):
         for problem in args.problems:
             proof=jobs.input_file(problem)
             directory=getattr(args,'project_dir',None) or project_config.directory_for(proof)
-            config=project_config.open_project(directory,model_overrides=model_overrides(args),
+            config=project_config.open_project(directory,carrier=args.carrier,model_overrides=model_overrides(args),
                 workers=proof_workers(args) if args.max_concurrency is not None else None,
                 seconds=args.time_budget_seconds)
             configurations[problem]=(directory,config)
@@ -286,40 +293,44 @@ def dispatch(args):
                 selection=target_selection.resolve(problem,requested=getattr(args,'target',None),selection_file=getattr(args,'target_file',None))
                 if selection['status']!='SELECTED':return selection
                 selections[str(problem)]=selection
-        selected_environment = (lean_environment.resolve(lean_root=getattr(args,'lean_root',None),
-            mathlib_root=getattr(args,'mathlib_root',None),lean_version=getattr(args,'lean_version',None),
-            mathlib_ref=getattr(args,'mathlib_version',None)) if explicit else
-            __import__('runtime_config').require_environment() if args.track!='nl0' else None)
-        import local_config
-        local=local_config.current()
-        libraries=[]
-        for specification in getattr(args,'lean_library',[]):
-            configured=[row for row in local['libraries'] if row['name']==str(specification)] if local and 'libraries' in local else []
-            libraries.append(Path(configured[0]['specification']['path']) if configured else specification)
         settings=[]
         for problem in args.problems:
             directory,config=configurations[problem]
-            chosen=profiles(args,config)
-            workers=proof_workers(args,config['max_concurrency'])
-            settings.append({'configuration':str(Path(directory).resolve()/project_config.NAME),
-                             'profiles':chosen,'stages':config['stages'],'max_concurrency':workers})
-            prepared.append(jobs.prepare(problem,track=args.track,profiles=chosen,max_concurrency=workers,
-                configuration=config,
-                materials=args.material,source=args.source,audit=args.audit,output=args.output,
-                policy=args.policy,time_budget_seconds=args.time_budget_seconds,
-                target=selections.get(str(problem)),formalization=selected_mode,stop_after=getattr(args,'stop_after',None),
-                lean_environment=selected_environment,lean_libraries=libraries))
+            name=config.get('carrier','codex')
+            with local_config.select(name):
+                selected_environment = (lean_environment.resolve(lean_root=getattr(args,'lean_root',None),
+                    mathlib_root=getattr(args,'mathlib_root',None),lean_version=getattr(args,'lean_version',None),
+                    mathlib_ref=getattr(args,'mathlib_version',None)) if explicit else
+                    __import__('runtime_config').require_environment() if args.track!='nl0' else None)
+                local=local_config.current()
+                libraries=[]
+                for specification in getattr(args,'lean_library',[]):
+                    configured=[row for row in local['libraries'] if row['name']==str(specification)] if local and 'libraries' in local else []
+                    libraries.append(Path(configured[0]['specification']['path']) if configured else specification)
+                chosen=profiles(args,config)
+                workers=proof_workers(args,config['max_concurrency'])
+                settings.append({'configuration':str(project_config.project_file(directory)),'carrier':name,
+                                 'profiles':chosen,'stages':config['stages'],'max_concurrency':workers})
+                prepared.append(jobs.prepare(problem,track=args.track,profiles=chosen,max_concurrency=workers,
+                    configuration=config,
+                    materials=args.material,source=args.source,audit=args.audit,output=args.output,
+                    policy=args.policy,time_budget_seconds=args.time_budget_seconds,
+                    target=selections.get(str(problem)),formalization=selected_mode,stop_after=getattr(args,'stop_after',None),
+                    lean_environment=selected_environment,lean_libraries=libraries))
+        with local_config.select(name):
+            concurrency=__import__('concurrency').resolve(workers)
         summary={'status':'PREPARED_NOT_STARTED','runs':[p['root'] for p in prepared],
-                 'profiles':chosen,'proof_concurrency':(__import__('concurrency').resolve(workers)
+                 'profiles':chosen,'proof_concurrency':(concurrency
                     if args.track in {'full','translate'} else None),
                  'concurrent_cases':args.case_concurrency or len(prepared)}
         summary['formalization']=selected_mode
         summary['lean_environment']=selected_environment
         summary['source_policy_notice']='Unavailable primary sources can produce only an explicitly conditional result with warn.json/warn.md, never an unqualified PASS.'
-        summary['audit_r_concurrency']=__import__('concurrency').resolve(workers) if args.track in {'nl0','full'} else None
+        summary['audit_r_concurrency']=concurrency if args.track in {'nl0','full'} else None
         summary['project_settings']=settings
         if any(item['profiles']!=chosen for item in settings):summary['profiles']=None
-        if any(item['max_concurrency']!=workers for item in settings):
+        if any(job['lean_environment']!=selected_environment for job in prepared):summary['lean_environment']=None
+        if any(item['max_concurrency']!=workers or item['carrier']!=name for item in settings):
             summary['proof_concurrency']=summary['audit_r_concurrency']=None
         if args.command=='prepare':return summary
         launched=launch(prepared,detached=args.detach,case_concurrency=args.case_concurrency)

@@ -41,12 +41,19 @@ judgment. Use an explicitly checked text source when the extraction is ambiguous
 
 ### Project configuration
 
-On the first `prepare` or `run`, Yui creates `yui-config.json` beside the input
-proof. Nested inputs reuse the nearest existing project configuration up to the
+On the first `prepare` or `run`, Yui creates `.yui/yui-config.json` under the
+input directory. An existing `yui-config.json` at the project root remains
+readable in place. If both exist, the file in `.yui/` takes precedence. Nested inputs reuse the nearest existing project configuration up to the
 Git root. To select the project for a new nested input explicitly, pass
 `--project-dir /path/to/project`.
 To edit settings before the first run, use
-`yui.py init-config /path/to/project`. Both commands preserve an existing file.
+`yui.py init-config /path/to/project --carrier agy`. Use `agy` for Antigravity
+CLI, `opencode` for OpenCode or `codex` for Codex. A new project with no
+explicit choice and old files missing `carrier` both default to Codex.
+Run [setup](../../setup/README.md) and `doctor` for that carrier first.
+All three commands preserve an existing file. A conflicting CLI selection
+stops preparation. To compare carriers use distinct `--project-dir` values,
+or change the carrier and its model settings together for future runs.
 Each input in a batch uses its own project unless an explicit project directory
 is shared.
 
@@ -55,7 +62,7 @@ defaults on a fresh installation. `model` supplies the NL0 model settings;
 `phase_models.nl0_to_lean` supplies the Lean settings. The six entries in
 `stages` accept independent overrides of `id`, `reasoning_effort`, `speed`
 and `automatic_fallback`. Empty entries inherit the corresponding defaults.
-For example, set both base efforts to `xhigh` and edit the generated entry
+For example, on a compatible Codex model, set both base efforts to `xhigh` and edit the generated entry
 `"2basis": {"reasoning_effort": "max"}` to use max for every foundation role,
 including its private Lean workers. The other stage keys are `nl0`, `audit-a`,
 `nl02lean`, `audit-b` and `b2lean`. The native carrier supports standard
@@ -69,6 +76,11 @@ existing project file. Each prepared run binds its effective settings in
 detached workers and supported recovery use the run's bound settings. A bounded
 continuation records the time remaining before the original deadline.
 The setup command separately records tool, environment and authentication locations.
+OpenCode model IDs use `provider/model`. Only providers selected during setup
+are available to the project. A project config contains no login material.
+Use `observe RUN` and `errors RUN` to follow a detached Antigravity or
+OpenCode case. Its updates stay in the run directory. Only a bound Codex
+owner can receive a Codex queue notification.
 
 Full Lean runs seal the graph accepted by Audit A and translate it directly
 by default. To request an extra pass over flagged inferences, set
@@ -440,7 +452,7 @@ are preserved. Cleanup can remove scientific results only when explicitly reques
 Use `yui.py doctor` and `yui.py selftest`. Software tests and neutral controls are
 inside this skill; no examples checkout, test/support directory, old results,
 personal skills or chat memory are required. The current strong isolation backend
-requires macOS sandbox-exec, an authenticated compatible Codex carrier, Python,
+requires macOS sandbox-exec, a compatible configured carrier, Python,
 ripgrep and the pinned Lean/Mathlib environment. Missing prerequisites fail
 explicitly; no unrestricted execution fallback is silently used. Selftests use
 neutral fixtures and controlled executors, not a new mathematical benchmark.

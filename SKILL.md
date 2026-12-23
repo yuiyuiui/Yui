@@ -27,7 +27,7 @@ exact stop/continue/accept-conditional decision. After the shared Audit B, b2lea
 must check the actual closed export and transitive trust. Never present an
 approved conditional fallback or source-qualified result as unconditional.
 Each project can select model settings independently for 2basis, NL0, Audit A,
-nl02lean, Audit B and b2lean in its own `yui-config.json`.
+nl02lean, Audit B and b2lean in its own `.yui/yui-config.json`.
 
 The installed skill root is the directory containing this `SKILL.md`. Keep
 `nl0/` and `nl02lean/` beside it; no enclosing
@@ -56,7 +56,11 @@ both separate phases. The project file supplies the NL0 and Lean model defaults
 and any overrides for each of the six stages. The user
 does not prepare queues, task packets or controller jobs manually.
 Before first use or an environment switch, execute [the local adaptation entry](setup/README.md).
-It publishes the checked local default. Use that default for formalization by
+Select the invoking client for new projects and setup with `--carrier codex`,
+`--carrier agy` (Antigravity CLI) or `--carrier opencode`, unless the user
+chooses another. Check `doctor` with the same flag. Use the existing project
+selection when present. Never change a project's carrier implicitly.
+Use the selected carrier's checked default for formalization by
 omitting Lean and Mathlib version and path options on `prepare` and `run`.
 Pass [per-run overrides](nl0/references/lean-environments.md) when the user
 requests particular paths or versions. Resolve installation choices through setup.
@@ -66,8 +70,10 @@ and environment while owning independent role conversations.
 The invoking owner follows [foreground handoff and monitoring](nl0/references/owner-observation.md).
 Dispatch with `--detach`, verify process identities and report the initial
 phase, then end the foreground turn. The detached controller saves a
-snapshot each interval and sends it to the bound owner through the local Codex
-queue. Interpret incoming reports in the owner's language and follow the
+snapshot each interval. Codex can forward it to the bound owner thread.
+On Antigravity and OpenCode, read `logs/owner-progress.jsonl` or use
+`yui.py observe RUN` and `yui.py errors RUN` for local updates.
+Interpret reports in the owner's language and follow the
 entry's terminal validation and cleanup procedure on completion.
 Frozen workers perform only their assigned roles.
 
@@ -259,11 +265,13 @@ proofs are never an input source for these stages.
 The Yui arm receives only the declared Yui rules and task material. The direct
 arm receives a minimal task/tool contract and the same mathematical inputs,
 without Yui planning, strategy or shared-proof guidance. Log controller-supplied instructions, frozen inputs, native configuration,
-tool schemas/results, reported model identity, phase, usage and health. Native
-Codex manages model networking and context; Yui does not intercept HTTP payloads.
+tool schemas/results, reported model identity, phase, usage and health. The selected
+client manages model networking and context. Yui does not intercept HTTP payloads.
 Actual tier and per-response usage coverage remain unknown when not exposed. Never execute model-generated Python or shell text.
 
-Use or initialize `yui-config.json` in the user's project before dispatch.
+Use or initialize `.yui/yui-config.json` in the user's project before dispatch.
+Preserve legacy root-level `yui-config.json` files. Each run binds its carrier,
+model choices and inputs. Keep project data outside the installation.
 Apply requested phase choices there and freeze the effective settings with the job. The current isolated native Codex carrier requests
 Standard speed and checks model/effort availability without fallback. Freeze
 and record each stage's selected profile;

@@ -292,9 +292,9 @@ class BasisCaseBatchTests(unittest.TestCase):
             job=jobs.prepare(problem,track='full',profiles=harness_support.PROFILES,output=base/'run',
                              max_concurrency=1,time_budget_seconds=180)
             # Changing the project after preparation must not change this run.
-            config=ir.load(base/project_config.NAME)
+            config=ir.load(base/project_config.PROJECT_FILE)
             config['lean']['refine_audited_graph']=True
-            ir.write(base/project_config.NAME,config)
+            ir.write(base/project_config.PROJECT_FILE,config)
             [(root,result)]=self.batch(base,['direct-refinement'],[job])
             self.assertEqual(result['status'],'WORKFLOW-PASSED',result)
             self.assertFalse(list((root/'nl0').glob('refine-*')))

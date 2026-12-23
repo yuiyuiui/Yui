@@ -229,7 +229,7 @@ class JobEntryTests(unittest.TestCase):
         r=subprocess.run(command,capture_output=True,text=True)
         self.assertEqual(r.returncode,0,r.stdout+r.stderr)
         self.assertIn(json.loads(r.stdout)['status'],{'TARGET_SELECTION_REQUIRED','TARGET_REVIEW_REQUIRED'})
-        self.assertTrue((self.problem.parent/'yui-config.json').is_file())
+        self.assertTrue((self.problem.parent/'.yui/yui-config.json').is_file())
         self.assertFalse((self.problem.parent/'rigorous-proof').exists())
 
     def test_invalid_worker_limits_fail_before_preparation(self):

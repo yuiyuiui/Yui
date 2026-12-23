@@ -110,9 +110,9 @@ def qualify(previous):
             raise ValueError('Prior own-node profile changed')
         # Read back incomplete stages without altering their historical receipts.
         exposure = native_client.audit(stage, write_receipt=False)
-        if exposure['status'] != 'NATIVE-CODEX-CONTEXT-CHECK-PASSED':
+        if not native_client.context_passed(exposure):
             raise ValueError('Prior native context is not intact: '+sid)
-        names = ['prompt.txt', 'native-client.json', 'effective-config.toml', 'system.txt',
+        names = ['prompt.txt', 'native-client.json', 'effective-config.toml', 'effective-acp.json', 'system.txt',
                  'tools.json', 'client.jsonl', 'execution-manifest.json', 'local-helpers.json',
                  'proof-progress-actions.json']
         files.update(stage/n for n in names if (stage/n).is_file())

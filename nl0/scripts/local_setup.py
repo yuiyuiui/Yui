@@ -23,6 +23,7 @@ DEFAULT_LEAN_PAIR = ('4.35.0', '56a005855ea17e0b0958f73ec801ae140b0a1679')
 
 def parsers(commands):
     p=commands.add_parser('setup',help='Execute setup/README.md: adapt, verify or switch the local default')
+    p.add_argument('--carrier',choices=local_config.rules.CARRIERS,default='codex')
     p.add_argument('--mode',choices=['nl0','lean'])
     p.add_argument('--lean-root',type=Path);p.add_argument('--mathlib-root',type=Path)
     p.add_argument('--lean-version');p.add_argument('--mathlib-version')
@@ -30,6 +31,7 @@ def parsers(commands):
     p.add_argument('--directory',type=Path)
     p.add_argument('--codex-binary',type=Path);p.add_argument('--auth-home',type=Path)
     p.add_argument('--rg-binary',type=Path);p.add_argument('--profiles-file',type=Path)
+    p.add_argument('--opencode-account',help='Select a saved account label inside each private OpenCode session')
     p.add_argument('--skill-root',type=Path)
     p.add_argument('--lean-library',action='append',type=Path,default=[])
     p.add_argument('--no-libraries',action='store_true',help='Explicitly remove optional libraries from the new default')
@@ -76,6 +78,9 @@ def register_skill(requested=None):
     metadata=yaml.safe_load(text.split('---',2)[1])
     if not isinstance(metadata,dict) or metadata.get('name')!='rigorous-proof' or not metadata.get('description'):
         raise ValueError('The skill entry must identify rigorous-proof')
+    if requested is None and local_config.carrier()!='codex':
+        root={'agy':'.gemini/antigravity-cli','opencode':'.config/opencode'}[local_config.carrier()]
+        requested=Path.home()/root/'skills/rigorous-proof'
     choices=[Path(requested).expanduser()] if requested else [
         Path.home()/'.codex/skills/rigorous-proof',Path.home()/'.agents/skills/rigorous-proof']
     for path in choices:
@@ -91,7 +96,7 @@ def register_skill(requested=None):
     return destination
 
 
-def host_check(directory):
+def host_check(directory, profiles=None, account=None):
     import runtime_config
     from setup_checks import record,source_readers
     if sys.platform!='darwin' or not Path('/usr/bin/sandbox-exec').is_file():
@@ -108,18 +113,27 @@ def host_check(directory):
                                                [{'kind':'bootstrap','entry':'setup/README.md'}])
     host=runtime_config.host_tools()
     import native_runtime
-    native_runtime.verify(host['codex'])
-    subprocess.run([host['codex']['code_mode_host']['path'],'--help'],
-                   capture_output=True,text=True,timeout=20,check=True)
+    key=local_config.carrier()
+    native_runtime.verify(host[key])
+    if key=='codex':
+        subprocess.run([host[key]['code_mode_host']['path'],'--help'],
+                       capture_output=True,text=True,timeout=20,check=True)
     subprocess.run([host['tools']['ripgrep']['binary_path'],'--version'],
                    capture_output=True,text=True,timeout=20,check=True)
     auth=runtime_config.auth_home()
-    if not (auth/'auth.json').is_file():
+    if key=='codex' and not (auth/'auth.json').is_file():
         raise local_config.rules.SetupRequired('Log into the selected Codex installation, then repeat setup',
                                                [{'kind':'login','binary':host['codex']['binary_path']}])
-    binding={'codex':host['codex'],'ripgrep':{'path':host['tools']['ripgrep']['binary_path'],
+    binding={key:host[key],'ripgrep':{'path':host['tools']['ripgrep']['binary_path'],
         'sha256':host['tools']['ripgrep']['sha256']},'python':str(Path(sys.executable).absolute()),
         'auth_home':str(auth)}
+    if key=='opencode':
+        from acp_client import provider
+        binding[key]['providers']=sorted({provider(p['id']) for p in profiles.values()})
+        if account:
+            if len(binding[key]['providers'])!=1 or binding[key]['providers']==['opencode']:
+                raise ValueError('Select one authenticated OpenCode integration for --opencode-account')
+            binding[key]['account']=account
     readers=source_readers(directory)
     return binding,record(directory,'host',{'host':binding,'platform':sys.platform,'source_readers':readers,
                 'python_version':list(sys.version_info[:3]),'credentials_copied':False})
@@ -202,9 +216,14 @@ def prune_evidence(storage, current):
 def run(args):
     """Serialize adaptation so evidence cleanup cannot touch an active setup."""
     if args.bootstrap:return bootstrap()
-    storage=CORE/'.runtime'
-    if storage.is_symlink():raise ValueError('Local setup storage must not be a symlink')
-    storage.mkdir(exist_ok=True)
+    with local_config.select(args.carrier):
+        return _locked_run(args)
+
+
+def _locked_run(args):
+    storage=local_config.path().parent
+    if storage.is_symlink() or (CORE/'.runtime').is_symlink():raise ValueError('Local setup storage must not be a symlink')
+    storage.mkdir(parents=True,exist_ok=True)
     lock=storage/'.setup.lock'
     if lock.is_symlink():raise ValueError('Setup lock must not be a symlink')
     with lock.open('a') as handle:
@@ -230,7 +249,7 @@ def _run(args,storage):
         defaults=json.loads(project_config.template(CORE).read_bytes())
         profiles=(json.loads(args.profiles_file.read_text()) if args.profiles_file else
                   previous['profiles'] if previous else
-                  {'nl0':defaults['model'],'lean':defaults['phase_models']['nl0_to_lean']})
+                  project_config.defaults(args.carrier,defaults))
         import runtime_config
         profiles={key:runtime_config.validate_profile(value) for key,value in profiles.items()}
         if set(profiles)!={'nl0','lean'}:raise ValueError('Select both model profile slots')
@@ -238,9 +257,18 @@ def _run(args,storage):
         choices={'YUI_CODEX_BINARY':args.codex_binary or host_defaults.get('codex',{}).get('binary_path'),
                  'YUI_RG_BINARY':args.rg_binary or host_defaults.get('ripgrep',{}).get('path'),
                  'YUI_CODEX_HOME':args.auth_home or host_defaults.get('auth_home')}
+        if args.carrier!='codex':
+            if args.codex_binary or args.auth_home:
+                raise ValueError('Codex binary and auth home are Codex-only options')
+            choices={'YUI_RG_BINARY':choices['YUI_RG_BINARY']}
         import setup_checks
         with local_config.use(None),use_environment(None),environment(choices):
-            host,host_result=host_check(attempt)
+            if args.carrier=='opencode':
+                account=args.opencode_account or host_defaults.get('opencode',{}).get('account')
+                host,host_result=host_check(attempt,profiles,account)
+            else:
+                if args.opencode_account:raise ValueError('Select --carrier opencode to use --opencode-account')
+                host,host_result=host_check(attempt)
             selected=select_environment(args,previous)
         skill=register_skill(args.skill_root)
         checks={'host':host_result,'skill':setup_checks.record(attempt,'skill',

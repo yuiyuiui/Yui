@@ -33,12 +33,12 @@ class ProjectConfigTests(unittest.TestCase):
         path.mkdir()
         (path/'proof.md').write_text('A supplied proof.\n')
         receipt = self.invoke('init-config',path)
-        self.assertEqual(Path(receipt['path']),path/project_config.NAME)
+        self.assertEqual(Path(receipt['path']),path/project_config.PROJECT_FILE)
         return path,receipt['configuration']
 
     def test_audited_graph_refinement_is_optional_boolean_and_frozen(self):
         path,config=self.project('refinement')
-        file=path/project_config.NAME
+        file=path/project_config.PROJECT_FILE
         lean=config['lean']
         self.assertIs(lean.pop('refine_audited_graph'),False)
         for enabled in (None,True,False):
@@ -60,7 +60,7 @@ class ProjectConfigTests(unittest.TestCase):
         path,config=self.project('lean-processes')
         self.assertEqual(config['lean'].pop('max_processes'),5)
         original=json.dumps(config,indent=4)
-        file=path/project_config.NAME
+        file=path/project_config.PROJECT_FILE
         file.write_text(original)
         self.assertEqual(project_config.open_project(path),config)
         for limit in (5,2):
@@ -83,18 +83,18 @@ class ProjectConfigTests(unittest.TestCase):
         self.assertIsNone(limits.pop('initial_native_seconds'))
         self.assertIsNone(limits.pop('initial_export_seconds'))
         original=json.dumps(config,indent=4)
-        (path/project_config.NAME).write_text(original)
+        (path/project_config.PROJECT_FILE).write_text(original)
         self.assertEqual(project_config.open_project(path),config)
-        self.assertEqual((path/project_config.NAME).read_text(),original)
+        self.assertEqual((path/project_config.PROJECT_FILE).read_text(),original)
         import lean_timeout_policy as policy
-        with project_config.use(path/project_config.NAME):
+        with project_config.use(path/project_config.PROJECT_FILE):
             self.assertIsNone(policy.author_timeout('native',{}))
             self.assertIsNone(policy.author_timeout('export',{}))
             self.assertEqual(policy.allowance(),(1200,False))
             with policy.whole_file_scope():
                 self.assertEqual(policy.allowance(),(1800,False))
         limits.update(initial_native_seconds=45,whole_file_seconds=5400,initial_export_seconds=1800)
-        (path/project_config.NAME).write_text(json.dumps(config))
+        (path/project_config.PROJECT_FILE).write_text(json.dumps(config))
         result=self.invoke('prepare',path/'proof.md','--track','nl0','--target','Every n equals itself.')
         job=json.loads((Path(result['runs'][0])/'job.json').read_bytes())
         with project_config.use(project_config.for_run(job)):
@@ -122,7 +122,7 @@ class ProjectConfigTests(unittest.TestCase):
         config['max_concurrency']=3
         other['model']['reasoning_effort']='low'
         for path,settings in [(left,config),(right,other)]:
-            (path/project_config.NAME).write_text(json.dumps(settings))
+            (path/project_config.PROJECT_FILE).write_text(json.dumps(settings))
         result=self.invoke('prepare',left/'proof.md',right/'proof.md','--track','nl0',
                            '--target','For every natural number n we have n = n.')
         self.assertIsNone(result['profiles'])
@@ -132,7 +132,7 @@ class ProjectConfigTests(unittest.TestCase):
         self.assertEqual([x['profiles']['nl0']['reasoning_effort'] for x in (first,second)],['xhigh','low'])
         self.assertEqual(first['max_concurrency'],3)
         self.assertEqual(json.loads(project_config.for_run(first).read_bytes()),config)
-        (left/project_config.NAME).write_text('{"new project edit":true}')
+        (left/project_config.PROJECT_FILE).write_text('{"new project edit":true}')
         jobs.validate(first)
         with project_config.use(project_config.for_run(first)):
             self.assertEqual(runtime_config.model_profile('audit-a-global')['reasoning_effort'],'max')
@@ -144,14 +144,14 @@ class ProjectConfigTests(unittest.TestCase):
         config['timeouts']['case_seconds']=79
         config['lean']['max_heartbeats']=8723
         original=json.dumps(config,indent=4)+'\n'
-        (path/project_config.NAME).write_text(original)
+        (path/project_config.PROJECT_FILE).write_text(original)
         sub=path/'source';sub.mkdir();proof=sub/'proof.md';proof.write_text('Proof text.')
         self.assertEqual(project_config.directory_for(proof),path)
         result=self.invoke('prepare',proof,'--project-dir',path,'--track','nl0',
                            '--target','Every integer n is equal to itself.','--nl0-effort','medium')
         job=json.loads((Path(result['runs'][0])/'job.json').read_bytes())
-        self.assertFalse((sub/project_config.NAME).exists())
-        self.assertEqual((path/project_config.NAME).read_text(),original)
+        self.assertFalse((sub/project_config.PROJECT_FILE).exists())
+        self.assertEqual((path/project_config.PROJECT_FILE).read_text(),original)
         self.assertEqual(job['time_budget_seconds'],79)
         with project_config.use(project_config.for_run(job)):
             self.assertEqual(runtime_config.model_profile('nl0-authoring')['reasoning_effort'],'medium')
@@ -161,7 +161,7 @@ class ProjectConfigTests(unittest.TestCase):
         path,config=self.project('stages')
         expected=dict(zip(project_config.STAGES,['max','medium','low','high','xhigh','ultra']))
         config['stages']={k:{'reasoning_effort':v} for k,v in expected.items()}
-        file=path/project_config.NAME;file.write_text(json.dumps(config))
+        file=path/project_config.PROJECT_FILE;file.write_text(json.dumps(config))
         effort=lambda role:runtime_config.model_profile(role)['reasoning_effort']
         def observe(stage):
             def read(*args,**kwargs):
@@ -184,12 +184,12 @@ class ProjectConfigTests(unittest.TestCase):
         with ThreadPoolExecutor(6) as pool:
             files=list(pool.map(lambda _:project_config.open_project(self.root,profiles=harness_support.PROFILES),range(12)))
         self.assertTrue(all(item==files[0] for item in files))
-        file=self.root/project_config.NAME
+        file=self.root/project_config.PROJECT_FILE
         config=files[0];config['stages']['typo']={}
         file.write_text(json.dumps(config))
         with self.assertRaisesRegex(ValueError,'stage'):self.invoke('init-config',self.root)
         self.assertEqual(json.loads(file.read_bytes()),config)
-        self.assertEqual(list(self.root.iterdir()),[file])
+        self.assertEqual(list(file.parent.iterdir()),[file])
         config['stages']={'audit-a':{'reasoning_effort':[]}}
         file.write_text(json.dumps(config))
         with self.assertRaisesRegex(ValueError,'reasoning effort'):self.invoke('init-config',self.root)

@@ -41,18 +41,46 @@ def binding(value):
         raise ValueError('Invalid setup evidence binding')
 
 
+CARRIERS = ('codex', 'agy', 'opencode')
+
+
+def carrier_key(host):
+    keys = [key for key in CARRIERS if key in host]
+    if len(keys) != 1:
+        raise ValueError('Expected exactly one native carrier')
+    return keys[0]
+
+
 def validate_host(value):
-    if not isinstance(value, dict) or set(value) != {'codex', 'ripgrep', 'python', 'auth_home'}:
+    if not isinstance(value, dict) or set(value) != {carrier_key(value), 'ripgrep', 'python', 'auth_home'}:
         raise ValueError('Invalid local host configuration')
     for key in ('auth_home', 'python'):
         if not isinstance(value[key], str) or not PurePath(value[key]).is_absolute():
             raise ValueError('Local host paths must be absolute')
     binding(value['ripgrep'])
-    native = value['codex']
+    key = carrier_key(value)
+    native = value[key]
     if (not isinstance(native, dict) or not isinstance(native.get('binary_path'), str)
             or not PurePath(native['binary_path']).is_absolute()
             or not SHA.fullmatch(native.get('sha256', '')) or not native.get('version')):
         raise ValueError('Invalid selected native carrier')
+    if key != 'codex':
+        fields = {'binary_path','sha256','version','carrier'}
+        if key=='opencode':
+            fields.add('providers')
+            if 'account' in native:
+                fields.add('account')
+                if (not isinstance(native['account'],str) or not native['account'].strip()
+                        or native['account'].startswith('-')):
+                    raise ValueError('Invalid OpenCode account label')
+            names = native.get('providers')
+            if not isinstance(names,list) or not names or not all(isinstance(n,str) and n for n in names):
+                raise ValueError('Missing OpenCode provider selection')
+        if set(native) != fields or native['carrier'] != key:
+            raise ValueError('Invalid ACP carrier binding')
+        return value
+    if 'carrier' in native:
+        raise ValueError('Unexpected carrier tag in Codex binding')
     binding(native['code_mode_host'])
     if native.get('package_manifest') is not None:
         binding(native['package_manifest'])

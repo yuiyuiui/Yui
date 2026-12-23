@@ -76,7 +76,7 @@ class Sessions:
                 transport = {k: getattr(stage, k) for k in (
                     'proc', 'work', 'reader_thread', 'inbox', 'rpc_id', 'thread_id',
                     'model_calls', 'tool_history', 'allowed_user_messages',
-                    'network_proxy','handoff_results',
+                    'network_proxy','handoff_results','acp',
                     'native_usage_total','process_owner') if hasattr(stage, k)}
                 owner_logs = getattr(stage, 'workspace_owner_logs', stage.logs)
                 if stage.mode=='proof' and template.mode=='proof':
@@ -109,11 +109,12 @@ class Sessions:
                 stage.__dict__.update(template.__dict__)
                 stage.__dict__.update(transport)
                 stage.native_usage_baseline=transport.get('native_usage_total',{})
-                for name in ('native-client.json','effective-config.toml'):
+                for name in ('native-client.json','effective-config.toml','effective-acp.json'):
                     original=Path(owner_logs)/name
                     if original.is_file():shutil.copyfile(original,stage.logs/name)
                 if (stage.logs/'native-client.json').is_file():
                     receipt=json.loads((stage.logs/'native-client.json').read_text())
+                    if getattr(stage,'acp',None):receipt['retained_session']=True
                     receipt['role_system_sha256']=__import__('hashlib').sha256(stage.system.encode()).hexdigest()
                     write(stage.logs/'native-client.json',receipt)
                 stage.workspace_owner_logs = owner_logs
@@ -135,7 +136,7 @@ class Sessions:
             stage._role_dispatching = False
         with self.lock:
             entry['records'].extend(bind(stage.logs/name) for name in ('result.json','accepted.json','execution-manifest.json','tools.jsonl','exposure-audit.json',
-                'native-client.json','effective-config.toml','client.jsonl','prompt.txt','system.txt')
+                'native-client.json','effective-config.toml','effective-acp.json','client.jsonl','prompt.txt','system.txt')
                 if (stage.logs/name).is_file())
             entry['records'].extend(bind(path) for path in (stage.logs/'library').glob('*/library-sources.json'))
         return result

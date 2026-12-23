@@ -7,7 +7,9 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+sys.dont_write_bytecode = True
 
+import local_config
 from runtime_config import CORE, verify
 
 
@@ -19,6 +21,7 @@ def main():
     import local_setup
     local_setup.parsers(commands)
     doctor=commands.add_parser('doctor')
+    doctor.add_argument('--carrier',choices=local_config.rules.CARRIERS,default='codex')
     doctor.add_argument('--no-lean',action='store_true',help='Check the host carrier/isolation for pure NL0 without selecting Lean')
     delivered=commands.add_parser('verify-delivery',help='Recheck a retained public delivery directory')
     delivered.add_argument('directory',type=Path)
@@ -35,6 +38,7 @@ def main():
     tests.add_argument('--comparison-environment',type=Path)
     tests.add_argument('--report',type=Path)
     stage = commands.add_parser('stage')
+    stage.add_argument('--carrier',choices=local_config.rules.CARRIERS,default='codex')
     stage.add_argument('prompt', type=Path)
     stage.add_argument('--phase', required=True)
     stage.add_argument('--arm', choices=['direct', 'yui'], default='yui')
@@ -54,6 +58,15 @@ def main():
     status.add_argument('source',type=Path)
     for name in ['interface','interface-review','workflow']:status.add_argument('--'+name,type=Path)
     args = parser.parse_args()
+    if args.command in ('stage','doctor'):
+        with local_config.select(args.carrier):
+            return execute(args)
+    return execute(args)
+
+
+def execute(args):
+    import local_setup
+    import entrypoint
     if args.command=='setup':
         try:result=local_setup.run(args)
         except Exception as error:
@@ -117,13 +130,15 @@ def main():
         from exposure import audit_run
         result = audit_run(args.directory)
         print(json.dumps(result,indent=2))
-        return 0 if result and all(x['status']=='NATIVE-CODEX-CONTEXT-CHECK-PASSED' for x in result) else 1
+        return 0 if result and all(__import__('native_client').context_passed(x) for x in result) else 1
     elif args.command=='case-status':
         from case_status import project
         print(json.dumps(project(args.source,interface=args.interface,interface_review=args.interface_review,workflow=args.workflow),indent=2))
     else:
         if args.kind=='nl0' and not args.case_id:
-            parser.error('--kind nl0 requires an explicit --case-id')
+            raise SystemExit('--kind nl0 requires an explicit --case-id')
+        if args.out.resolve().is_relative_to(CORE):
+            raise ValueError('Choose a stage directory outside the Yui installation')
         verify()
         from clean_stage import ArtifactStage
         sys.path.insert(0, str(CORE / 'nl02lean/scripts'))
@@ -133,10 +148,13 @@ def main():
         worker = ArtifactStage(args.out, args.prompt.read_text(), phase=args.phase, arm=args.arm,
                                timeout=args.timeout_seconds, budget=budget, inputs=args.inputs,
                                kind=args.kind, case_id=args.case_id, library=not args.no_library)
-        result, artifact = worker.execute()
+        try:
+            result, artifact = worker.execute()
+        finally:
+            worker.release_resources('WORKFLOW_FINALIZED')
         print(json.dumps({'stage': result, 'concurrency': budget.report()}, indent=2))
         blocked = {'SUBSTANTIVE_GAP','SUSPECTED_GAP','SOURCE_UNAVAILABLE','MISSING_SOURCE_STATEMENT','INPUT_CONFLICT'}
-        return 0 if artifact is not None and artifact.get('status') not in blocked and result.get('measurement_valid') else 1
+        return 0 if artifact is not None and artifact.get('status') not in blocked and result.get('execution_qualified') else 1
     return 0
 
 

@@ -30,9 +30,10 @@ Yui completed this benchmark **2.67 times as fast**, using **13.8% more observed
 
 You can use this workflow to review a proof just in natural language level with low time and tokens cost. Yui builds a proof graph (**NL0**) that records what each step assumes and what it establishes. In **Audit A**, independent reviewers check the overall argument and each local deduction. You receive the graph and the review outcome.
 
-Each proof project owns a `yui-config.json`. Yui creates it beside the input
-on the first run. To configure stages beforehand, run
-`python3 -B /path/to/Yui/nl0/scripts/yui.py init-config /path/to/project`.
+Each new proof project owns `.yui/yui-config.json`. The first run creates
+it under the project directory. To choose the carrier and configure stages
+beforehand, run `python3 -B /path/to/Yui/nl0/scripts/yui.py init-config /path/to/project --carrier opencode`.
+Existing root-level configurations continue to work without migration.
 See [stage settings and project directory selection](nl0/references/operation.md#project-configuration).
 
 ## 4. Real cases
@@ -41,7 +42,12 @@ See [stage settings and project directory selection](nl0/references/operation.md
 
 ## 5. Installation and requirements
 
-After downloading Yui, ask Codex to execute [the local adaptation entry](setup/README.md), then start using the skill.
+One macOS installation supports Codex, Antigravity CLI and OpenCode.
+Follow [the local adaptation entry](setup/README.md) for each carrier you use.
+Choose the same carrier for setup, doctor and the first project command.
+For example, after selecting your OpenCode provider and model during setup, use
+`--carrier opencode` on the first run. The other choices are `agy` and `codex`.
+Without a selection, a new project uses Codex. Existing projects keep their selection.
 
 The installation contains reusable code, instructions and synthetic software tests.
 Each proof task stores its inputs, progress and results in its own directory outside
@@ -50,7 +56,7 @@ Yui does not infer one from an old global lock or read obsolete task formats.
 
 ### Use
 
-Open the folder containing your proof in Codex and ask, for example, `Use $rigorous-proof to formalize Theorem 1 in proof.pdf unconditionally.` You can also start the workflow from the repository root using the CLI.
+Open the folder containing your proof in your chosen client and ask, for example, `Use $rigorous-proof to formalize Theorem 1 in proof.pdf unconditionally.` You can also start the workflow from the repository root using the CLI.
 
 ```sh
 .venv/bin/python -B nl0/scripts/yui.py run /path/to/proof.pdf \
@@ -68,7 +74,7 @@ Yui saves the outcome and its supporting files in the run’s `delivery/` direct
 
 ### Final closure and recovery
 
-To continue on a newly set up Codex carrier, use an exited unconditional
+To continue after setting up an updated version of the same carrier, use an exited unconditional
 run whose current checkpoint is a formal local NL0 graph return after
 checked `2basis`. The new run copies the verified evidence and keeps the
 original Lean environment, model profiles and case deadline. It starts

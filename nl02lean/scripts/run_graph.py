@@ -49,7 +49,8 @@ def run(cpath, ppath, out, *, shared_store=None, max_concurrency='auto', timeout
     configuration = budget.configure(len(nodes))
     print(__import__('json').dumps({'model_concurrency': configuration}, ensure_ascii=False), flush=True)
     lock = pilot.load_lock()
-    for path, expected in [(Path(lock['codex']['binary_path']),lock['codex']['sha256']),
+    native = lock[__import__('local_config').carrier()]
+    for path, expected in [(Path(native['binary_path']),native['sha256']),
                            (Path(lock['lean']['local_path'])/'bin/lean',lock['lean']['binary_sha256']),
                            (Path(lock['tools']['ripgrep']['binary_path']),lock['tools']['ripgrep']['sha256'])]:
         ir.need(ir.digest(path) == expected,'pinned binary changed: '+str(path))

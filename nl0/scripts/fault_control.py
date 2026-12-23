@@ -65,10 +65,11 @@ def case_deadline_error(error):
             and error['outcome'].get('stop_reason')=='CASE_DEADLINE')
 
 
-def capture_owner(root):
+def capture_owner(root, *, carrier='codex'):
     """Owner-only routing; never add the foreground task to mathematical input."""
     thread = os.environ.get('YUI_OWNER_THREAD_ID') or os.environ.get('CODEX_THREAD_ID')
-    execution.atomic(Path(root)/'owner-context.json', {'version': VERSION, 'thread_id': thread})
+    execution.atomic(Path(root)/'owner-context.json', {'version': VERSION,
+        'thread_id': thread if carrier=='codex' else None, 'carrier':carrier})
 
 
 def validate_context(root, binding, required=False):
@@ -92,6 +93,7 @@ def verify_basis_choice(checkpoint):
 
 def queue_notification(thread, message, *, resume=False):
     request={'resume_requested':True,'takeover':'UNCONFIRMED'} if resume else {}
+    if __import__('local_config').carrier()!='codex':return {'status':'LOCAL_LOG_ONLY'}
     if not thread:return {'status': 'PENDING', 'reason': 'No owner task ID; use YUI_OWNER_THREAD_ID at dispatch',**request}
     binary = os.environ.get('YUI_CODEX_BINARY') or os.environ.get('CODEX_CLI_PATH') or shutil.which('codex')
     if not binary:
@@ -208,7 +210,7 @@ class Gate:
 
     def report(self):
         """A persisted bounded outbox; no LLM, no repeated successful messages."""
-        if self.state.get('notification', {}).get('status') in {'QUEUED','SUPPRESSED'}:return
+        if self.state.get('notification', {}).get('status') in {'QUEUED','SUPPRESSED','LOCAL_LOG_ONLY'}:return
         for receipt in self.state.get('checkpoint',{}).get('source_issue_notices',[]):
             try:
                 path=Path(receipt['path'])

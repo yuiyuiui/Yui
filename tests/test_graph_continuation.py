@@ -53,12 +53,12 @@ class GraphContinuationTests(unittest.TestCase):
         with local_config.use(old_ready):
             config = project_config.open_project(cls.root, profiles=support.PROFILES)
             config['lean']['refine_audited_graph'] = True
-            write(cls.root/project_config.NAME, config)
+            write(cls.root/project_config.PROJECT_FILE, config)
             cls.old_job = jobs.prepare(proof,track='full',formalization='unconditional',profiles=support.PROFILES,
                 target=target_selection.resolve(proof,requested=TARGET),materials=[material],
                 lean_libraries=[specification],output=cls.old,max_concurrency=1,time_budget_seconds=1800)
         config['lean']['refine_audited_graph'] = False
-        write(cls.root/project_config.NAME, config)
+        write(cls.root/project_config.PROJECT_FILE, config)
         result = cls.run_case(cls.old, stop=True)
         state = json.loads((cls.old/'protocol/work/state.json').read_text())
         if not (result.returncode==1 and state['node']=='nl0-local/revise-graph'):

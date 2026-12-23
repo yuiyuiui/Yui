@@ -1,4 +1,4 @@
-"""One ignored local default; frozen jobs never reread a changed default."""
+"""One ignored local default per carrier; frozen jobs never reread a changed default."""
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
@@ -16,8 +16,30 @@ _selected = ContextVar('yui_local_configuration', default=_UNSET)
 _provisional = ContextVar('yui_setup_in_progress', default=False)
 
 
+_carrier = ContextVar('yui_carrier', default='codex')
+
+
+@contextmanager
+def select(name):
+    if name not in rules.CARRIERS:
+        raise ValueError('Unknown carrier')
+    token = _carrier.set(name)
+    try:
+        yield
+    finally:
+        _carrier.reset(token)
+
+
+def carrier():
+    # A frozen job takes precedence over any defaults in its caller.
+    config = current() if scoped() else None
+    return rules.carrier_key(config['host']) if config else _carrier.get()
+
+
 def path():
-    return CORE/'.runtime/local-config.json'
+    name = _carrier.get()
+    storage = CORE/'.runtime'
+    return (storage if name == 'codex' else storage/name)/'local-config.json'
 
 
 def scoped():
@@ -44,6 +66,8 @@ def current():
     if file.is_symlink():
         raise rules.SetupRequired('Local configuration must not be a symlink')
     value = rules.validate_config(json.loads(file.read_text()))
+    if rules.carrier_key(value['host']) != _carrier.get():
+        raise rules.SetupRequired('Configured native carrier does not match selected setup')
     if Path(value['root']).resolve() != CORE.resolve():
         raise rules.SetupRequired('The installation moved; execute setup/README.md again')
     return value
@@ -68,7 +92,7 @@ def verify(value, *, evidence=True):
     (rules.validate_runtime if frozen else rules.validate_config)(value)
     import native_runtime
     from controller_common import verify_bindings
-    native_runtime.verify(value['host']['codex'])
+    native_runtime.verify(value['host'][rules.carrier_key(value['host'])])
     verify_bindings([value['host']['ripgrep']])
     if not Path(value['host']['python']).is_file():
         raise rules.SetupRequired('The configured Python interpreter is missing')

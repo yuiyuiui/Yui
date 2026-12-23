@@ -1,5 +1,36 @@
 # Native execution boundary
 
+All carriers use the same role validators, budgets, proof checks and artifact
+directories. Each client handles its own provider connection. Lean runs
+separately in its offline sandbox.
+
+## Antigravity CLI and OpenCode
+
+Yui starts `agy acp --stdio` or `opencode acp` in a dedicated macOS sandbox.
+The client confirms the selected model and applicable reasoning option during
+session setup. Each ACP prompt contains the role instructions and the bound
+work message as separate text blocks. ACP does not provide Codex's developer
+message channel. Yui exposes no ACP host terminal or filesystem operations.
+A per-session HTTP MCP server listens on loopback at a random private path.
+It lists the role's tools and forwards calls to the existing stage thread.
+Late and unassigned calls are rejected. A cancellation notification alone
+cannot complete a turn. The prompt's reply determines the terminal event.
+
+Antigravity uses its macOS login and an isolated customization directory.
+OpenCode gets private config, data, state and cache directories. Only the
+selected provider is enabled. A saved integration passes between the official
+CLI's export and import commands over a pipe. Account selection happens in
+the isolated copy. Temporary authentication state follows the role workspace
+lifecycle. The receipt contains the selected provider and optional account
+label, never a credential or the MCP capability URL.
+
+`effective-acp.json` records the requested settings. The context check reads
+session negotiation, role instructions, advertised tools and dispatched prompts.
+This check cannot attest to provider-side routing or hidden client context.
+Usage can be partial even for a successful submission.
+
+## Codex
+
 Yui controls the workflow through the official Codex app-server stdio interface.
 Codex connects directly to the model service using its own networking and login.
 Production Yui does not host a model HTTP endpoint, forward responses, parse SSE,

@@ -162,6 +162,9 @@ def choose(variable, candidates):
 def auth_home():
     import local_config
     local = local_config.current()
+    carrier = local_config.carrier()
+    if carrier != 'codex':
+        return Path.home()/('.gemini/antigravity-cli' if carrier == 'agy' else '.local/share/opencode')
     selected = local['host']['auth_home'] if local else str(Path.home()/'.codex')
     if not (local and local_config.scoped()):
         selected = os.environ.get('YUI_CODEX_HOME', selected)
@@ -174,26 +177,34 @@ def host_tools():
             'macOS sandbox-exec; unsupported hosts fail before native execution'}}
     import local_config
     local = local_config.current()
-    if local is not None and (local_config.scoped() or
+    carrier = local_config.carrier()
+    if local is not None and (carrier != 'codex' or local_config.scoped() or
             not any(os.environ.get(k) for k in ('YUI_CODEX_BINARY','YUI_RG_BINARY'))):
         host=local['host']
-        lock['codex']=deepcopy(host['codex'])
+        lock[carrier]=deepcopy(host[carrier])
         lock['tools']={'ripgrep':{'binary_path':host['ripgrep']['path'],'sha256':host['ripgrep']['sha256']},
                        'python':{'binary_path':host['python']}}
         return lock
+    rg = choose('YUI_RG_BINARY', [shutil.which('rg'),
+        '/Applications/ChatGPT.app/Contents/Resources/codex-cli/codex-path/rg'])
+    if carrier != 'codex':
+        binary = choose('YUI_'+carrier.upper()+'_BINARY', [shutil.which(carrier),
+            '~/.local/bin/'+carrier, *(['~/.gemini/antigravity-cli/bin/agy'] if carrier == 'agy' else
+            ['~/.opencode/bin/opencode','/Applications/OpenCode.app/Contents/Resources/opencode-cli'])])
+        return _host_tools(str(binary),str(rg),json.dumps(lock,sort_keys=True),carrier)
     codex = choose('YUI_CODEX_BINARY', [shutil.which('codex'),
         '/Applications/Codex.app/Contents/Resources/codex',
         '/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex'])
-    rg = choose('YUI_RG_BINARY', [shutil.which('rg'),
-        '/Applications/ChatGPT.app/Contents/Resources/codex-cli/codex-path/rg'])
     return _host_tools(str(codex),str(rg),json.dumps(lock,sort_keys=True))
 
 
 @lru_cache(maxsize=8)
-def _host_tools(codex_name,rg_name,serialized):
-    lock=json.loads(serialized);codex,rg=Path(codex_name),Path(rg_name)
+def _host_tools(binary_name,rg_name,serialized,carrier='codex'):
+    lock=json.loads(serialized);binary,rg=Path(binary_name),Path(rg_name)
     from native_runtime import resolve
-    lock['codex'] = resolve(codex,subprocess.check_output([str(codex), '--version'], text=True).strip())
+    version=subprocess.check_output([str(binary),'--version'], text=True,timeout=20).strip()
+    lock[carrier] = (resolve(binary,version) if carrier=='codex' else
+        {'carrier':carrier,'binary_path':str(binary),'version':version,'sha256':digest(binary)})
     lock['tools'] = {'ripgrep': {'binary_path': str(rg), 'sha256': digest(rg)},
                      'python': {'binary_path': sys.executable}}
     return lock
@@ -211,6 +222,8 @@ def load_lock():
 def verify():
     import local_config
     local=local_config.current()
+    if local is None and local_config.carrier()!='codex':
+        raise local_config.rules.SetupRequired('Run yui.py setup --carrier '+local_config.carrier())
     if local is not None:
         local_config.verify(local,evidence=not local_config.scoped())
     selected = selected_environment()

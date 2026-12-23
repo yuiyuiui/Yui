@@ -93,6 +93,7 @@ def prepare(problem, *, track, profiles, max_concurrency=None, policy='normal',
     if set(profiles) != {'nl0','lean'}:
         raise ValueError('Freeze both profile slots; unused slots are not dispatched')
     profiles = {key:validate_profile(row) for key,row in profiles.items()}
+    import local_config
     import lean_environment as environments
     prior_run = Path(resume['prior_run']) if resume else graph_checkpoint.root if graph_checkpoint else None
     if prior_run and lean_libraries:raise ValueError('Recovery inherits frozen Lean libraries; do not attach a replacement')
@@ -132,16 +133,20 @@ def prepare(problem, *, track, profiles, max_concurrency=None, policy='normal',
                                                       seconds=time_budget_seconds)
         if max_concurrency is None:max_concurrency=configuration['max_concurrency']
         if time_budget_seconds is None:time_budget_seconds=configuration['timeouts']['case_seconds']
-        selected = lean_environment if lean_environment is not None else (
-            __import__('runtime_config').require_environment() if track != 'nl0' or lean_libraries else None)
+        with local_config.select(configuration.get('carrier','codex')):
+            selected = lean_environment if lean_environment is not None else (
+                __import__('runtime_config').require_environment() if track != 'nl0' or lean_libraries else None)
     configuration=project_config.effective(configuration,profiles,max_concurrency,time_budget_seconds)
     if selected is not None:
         selected = environments.verify(selected)
     from runtime_config import use_environment
     import lean_libraries as attached_lean
-    import local_config
     local_scope=local_config.use(prior.get('local_configuration')) if resume else nullcontext()
-    with local_scope,use_environment(selected),attached_lean.generated(None),ExitStack() as selections:
+    with local_config.select(configuration['carrier']),local_scope,use_environment(selected),attached_lean.generated(None),ExitStack() as selections:
+        if configuration['carrier'] != local_config.carrier():
+            raise ValueError('Carrier differs from the frozen host')
+        if configuration['carrier'] != 'codex' and local_config.current() is None:
+            raise local_config.rules.SetupRequired('Run yui.py setup --carrier '+configuration['carrier'])
         if track == 'translate' and source is None:
             raise ValueError('Translation requires an explicit accepted NL0 source directory')
         if track == 'audit-b' and audit is None:
@@ -160,7 +165,7 @@ def prepare(problem, *, track, profiles, max_concurrency=None, policy='normal',
         root.mkdir(parents=True,exist_ok=False)
         root=root.resolve();inputs=root/'inputs';inputs.mkdir()
         from fault_control import capture_owner
-        capture_owner(root)
+        capture_owner(root,carrier=configuration['carrier'])
         documents=[]
         try:
             import lean_libraries as attached_lean
@@ -232,13 +237,13 @@ def prepare(problem, *, track, profiles, max_concurrency=None, policy='normal',
                 import strategy_bank
                 job['optional_strategy_reference']=strategy_bank.prepare_references(
                     root,CORE,prior if prior_run else None)
-            import local_config
             local=local_config.current()
             if local is not None and not local_config.provisional():
                 local_config.verify(local,evidence=not local_config.scoped())
             from runtime_config import host_tools,auth_home
             tools=host_tools()
-            actual_host={'codex':tools['codex'],'ripgrep':{
+            key=configuration['carrier']
+            actual_host={key:tools[key],'ripgrep':{
                 'path':tools['tools']['ripgrep']['binary_path'],'sha256':tools['tools']['ripgrep']['sha256']},
                 'python':tools['tools']['python']['binary_path'],'auth_home':str(auth_home())}
             job['local_configuration']=local_config.for_job(local,profiles,selected,host=actual_host)
@@ -247,7 +252,7 @@ def prepare(problem, *, track, profiles, max_concurrency=None, policy='normal',
             if (any(r['path']==str(root/'runtime/workflow/workflow.json') for r in runtime)
                     and track in {'nl0','full'} and (not resume or resume.get('mode')=='basis-revision')):
                 job['workflow_protocol']='yui-workflow-1'
-            job['native_components']=deepcopy(tools['codex'])
+            job['native_components']=deepcopy(tools[key])
             if target:job['target_selection']=target
             if resume:
                 job['resume']=resume
@@ -368,7 +373,7 @@ def _validate(job, *, verify_runtime=True, verify_host=True):
         if verify_host:local_config.verify(job['local_configuration'],evidence=False)
         if (job['local_configuration']['profiles']!=job['profiles']
                 or job['local_configuration']['lean_environment']!=job.get('lean_environment')
-                or job['local_configuration']['host']['codex']!=job.get('native_components')):
+                or job['local_configuration']['host'][local_config.carrier()]!=job.get('native_components')):
             raise ValueError('Frozen local configuration differs from job bindings')
     if 'lean_environment' in job:
         selected = job['lean_environment']
@@ -424,4 +429,7 @@ def _validate(job, *, verify_runtime=True, verify_host=True):
     if verify_runtime:
         import runtime_snapshot
         runtime_snapshot.validate(job)
+        path=project_config.for_run(job)
+        if path.is_file() and json.loads(path.read_bytes()).get('carrier','codex') != job.get('native_components',{}).get('carrier','codex'):
+            raise ValueError('Frozen project carrier differs from the bound CLI')
     return job

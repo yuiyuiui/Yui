@@ -10,7 +10,8 @@ import ir
 from execution_state import current
 
 
-def resolve(requested='auto', *, node_count=None, backend='isolated_codex_cli', known_limit=None):
+def resolve(requested='auto', *, node_count=None, backend=None, known_limit=None):
+    if backend is None:backend='isolated_'+__import__('local_config').carrier()+'_cli'
     ir.need(known_limit is None or (type(known_limit) is int and known_limit > 0), 'invalid known backend limit')
     ir.need(node_count is None or (type(node_count) is int and node_count >= 0), 'invalid phase node count')
     if requested == 'auto':

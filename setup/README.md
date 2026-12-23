@@ -1,6 +1,6 @@
 # Adapt Yui to this computer
 
-This is the sole setup entry for Codex. Execute it before running a new Yui
+Use this setup entry for Codex, Antigravity CLI and OpenCode. Execute it before running a new Yui
 installation, to repair an invalid setup, or to change the default environment.
 Do the mechanical work yourself. Ask the user only for material choices that
 remain ambiguous, interactive login, or an operating-system action that you
@@ -23,9 +23,9 @@ options for you; the user does not need to learn these options.
 1. Resolve this repository's absolute path. A renamed directory, spaces in its
    name, or a GitHub archive without .git must work.
 2. Check macOS, Git, Python 3.11+, ripgrep, PDF extraction (pdftotext or pypdf),
-   the selected Codex binary and its matching codex-code-mode-host, and Elan if
+   the selected CLI (plus its matching codex-code-mode-host for Codex), and Elan if
    a Lean installation is needed.
-3. Reuse existing installations. Read .runtime/local-config.json if present.
+3. Reuse the chosen carrier's existing local setup if present.
    Do not search unrelated proof projects or import their instructions.
 4. Install missing system dependencies using the user's existing package manager
    where possible. On a Homebrew-equipped Mac, missing Git/Python/ripgrep/Elan
@@ -36,7 +36,7 @@ options for you; the user does not need to learn these options.
 5. Create the local Python environment and install the declared requirements:
    run Python 3.11+ on nl0/scripts/yui.py setup --bootstrap. Continue with the
    reported .venv/bin/python. Bootstrap is not a READY result.
-6. Locate the native Codex executable and its own matching helper from the
+6. For Codex, locate the native Codex executable and its own matching helper from the
    same installed distribution. Reuse the existing Codex desktop/CLI
    installation when compatible. Do not copy a helper from another release.
    Use --codex-binary, --rg-binary and --auth-home if needed. Keep credentials
@@ -45,6 +45,43 @@ options for you; the user does not need to learn these options.
 If a missing component needs current vendor-specific installation instructions,
 consult that vendor's official documentation and execute the supported route.
 Keep the user's existing installations and data.
+
+## Choose the client
+
+Use `--carrier codex` (default), `--carrier agy` or `--carrier opencode` on
+`setup` and `doctor`. Each has its own checked default. Use the same flag on
+a new project's `init-config`, `prepare` or `run`. Later jobs use the project
+selection. Rerunning setup for one client leaves the others alone.
+
+```sh
+.venv/bin/python -B nl0/scripts/yui.py setup --carrier agy --mode lean
+.venv/bin/python -B nl0/scripts/yui.py doctor --carrier agy
+```
+
+Antigravity needs a signed-in `agy` with ACP and HTTP MCP support. OpenCode
+needs `opencode acp` with the same capabilities. Discovery includes the CLI
+bundled with OpenCode.app. To select a specific installation set
+`YUI_AGY_BINARY` or `YUI_OPENCODE_BINARY` during setup. Check which models
+the client offers before using the factory choices (`gemini-4-neon` or
+`opencode/big-pickle`). A free provider can rate-limit the probe.
+
+For an authenticated OpenCode provider, choose a `provider/model` ID in
+both slots of `--profiles-file`. For example, a DeepSeek Flash file can contain
+
+```json
+{
+  "nl0":  {"id":"deepseek/deepseek-flash","reasoning_effort":"none","speed":"standard","automatic_fallback":false},
+  "lean": {"id":"deepseek/deepseek-flash","reasoning_effort":"none","speed":"standard","automatic_fallback":false}
+}
+```
+
+Run `setup --carrier opencode --mode lean --profiles-file /path/to/profiles.json`.
+With a single authenticated provider, `--opencode-account "account label"`
+selects a saved account inside the isolated session. Repeating setup reuses
+the saved selection. Use only an authorized provider. The CLI must support
+`auth export` and standalone `auth import`. Yui pipes that integration to a
+private workspace without changing the global account. Never place API keys
+in profiles, project settings, instructions or logs. A real probe may use quota.
 
 ## 2. Select the requested capability
 
@@ -68,7 +105,7 @@ The shared tools stay outside this repository. Do not run lake update in an
 existing pinned installation or overwrite old environments.
 
 Setup seeds new projects from the existing local choices or the packaged factory template.
-Each proof project owns its editable `yui-config.json`.
+Each new proof project owns its editable `.yui/yui-config.json`.
 Verify advertised model/reasoning availability. When a different selection is
 necessary, write a small owned JSON file containing the nl0 and lean profile
 slots, then supply --profiles-file. Never silently substitute a model.
@@ -92,18 +129,19 @@ Interpret the report:
 
 - READY: inspect mode and capabilities; proceed only for the requested scope.
 - NEEDS_USER_ACTION: complete the named choice/login/OS action and repeat this
-  same entry. For login, use the selected native Codex executable.
+  same entry. For login, use the selected native client.
 - FAILED: read the named attempt and its diagnostics, fix the actual cause and
   repeat. Do not bypass isolation or fabricate a successful check.
 
-Evidence is under .runtime/setup-evidence/. The current report is
-.runtime/setup-report.json and the usable default is .runtime/local-config.json.
+Codex keeps `setup-evidence/`, `setup-report.json` and `local-config.json`
+under `.runtime/`. Antigravity and OpenCode keep the corresponding files
+under `.runtime/agy/` and `.runtime/opencode/` respectively.
 They are ignored machine-local files. Setup keeps the current attempt and
 evidence still referenced by the usable default; completed inactive attempts
 are removed. Failed setup preserves the previous usable default. Active or
 unconfirmed process/workspace ownership prevents removal. Do not edit tracked
 source files to fill in versions, paths or credentials. After an installation
-or Codex update, rerun this entry and confirm `doctor` succeeds; an old READY
+or client update, rerun this entry for each affected carrier and confirm `doctor` succeeds; an old READY
 report does not certify changed files.
 
 ## 4. Optional external Lean libraries

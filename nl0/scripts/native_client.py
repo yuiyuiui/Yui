@@ -14,6 +14,20 @@ PROVIDER_WAIT_POLICY = {'version':'native-stdio-completion-wait-1', 'idle_second
     'raw_provider_terminal_observer':False, 'synthetic_terminal_or_usage':False}
 
 
+def transport():
+    from local_config import carrier
+    from acp_client import TRANSPORTS
+    return TRANSPORTS.get(carrier(),TRANSPORT)
+
+
+def context_passed(receipt, expected=None):
+    from acp_client import TRANSPORTS
+    name = receipt.get('transport',TRANSPORT)
+    if expected and name!=expected:return False
+    return (receipt.get('status')=='NATIVE-CODEX-CONTEXT-CHECK-PASSED' if name==TRANSPORT else
+            name in TRANSPORTS.values() and receipt.get('status')=='NATIVE-ACP-CONTEXT-CHECK-PASSED')
+
+
 def configuration(stage):
     return f'''model = {json.dumps(stage.model)}
 model_provider = "yui-native"
@@ -204,28 +218,36 @@ def audit(directory, *, write_receipt=True):
     data=json.loads(receipt.read_text());config=root/'effective-config.toml'
     from native_carrier import native_recovery
     if not native_recovery.verify_inputs(root,data):errors.append('unbound_recovery_input')
-    if hashlib.sha256(config.read_bytes()).hexdigest()!=data['config_sha256']:errors.append('native_config_changed')
-    import tomllib
-    settings=tomllib.loads(config.read_text());profile=data['profile']
-    if settings.get('model')!=profile['id'] or settings.get('model_reasoning_effort')!=profile['reasoning_effort'] or settings.get('service_tier')!='default':errors.append('native_profile_changed')
-    if settings.get('model_provider')!='yui-native':errors.append('provider_is_not_official')
-    if any(settings.get('features',{}).get(k) is not False for k in ('memories','plugins','shell_tool','multi_agent')):errors.append('native_isolation_changed')
-    calls=[]
-    for line in (root/'client.jsonl').read_text().splitlines():
-        row=json.loads(line);method=row.get('method');params=row.get('params') or {}
-        if method in {'thread/start','turn/start'}:calls.append(row)
-        if method=='thread/start':
-            if params.get('allowProviderModelFallback') is not False or params.get('model')!=profile['id'] or params.get('serviceTier')!='default':errors.append('thread_profile')
-            if params.get('developerInstructions')!=(root/'system.txt').read_text().removesuffix('\n'):errors.append('role_instructions_changed')
-            tools=json.loads((root/'tools.json').read_text());active={x['name']:x for x in tools}
-            registered={x['name']:x for x in params.get('dynamicTools',[])}
-            if any(registered.get(k)!=v for k,v in active.items()):errors.append('role_tool_catalog_changed')
-        if method=='turn/start':
-            for item in params.get('input',[]):
-                if item.get('type')!='text' or hashlib.sha256(item.get('text','').encode()).hexdigest() not in data.get('allowed_user_message_sha256',[]):errors.append('unbound_work_input')
-        if method=='turn/start' and (params.get('model')!=profile['id'] or params.get('effort')!=profile['reasoning_effort'] or params.get('serviceTierForTurn')!='default'):errors.append('turn_profile')
-    # A reused role has its original registration in its immutable ancestor logs.
-    if not calls:errors.append('no_native_work_dispatched')
+    import acp_client
+    profile=data['profile']
+    transport_id=data.get('transport',TRANSPORT)
+    acp=transport_id in acp_client.TRANSPORTS.values()
+    if acp:
+        acp_client.audit(root,data,errors)
+    else:
+        if transport_id!=TRANSPORT:errors.append('unknown_transport')
+        if hashlib.sha256(config.read_bytes()).hexdigest()!=data['config_sha256']:errors.append('native_config_changed')
+        import tomllib
+        settings=tomllib.loads(config.read_text());profile=data['profile']
+        if settings.get('model')!=profile['id'] or settings.get('model_reasoning_effort')!=profile['reasoning_effort'] or settings.get('service_tier')!='default':errors.append('native_profile_changed')
+        if settings.get('model_provider')!='yui-native':errors.append('provider_is_not_official')
+        if any(settings.get('features',{}).get(k) is not False for k in ('memories','plugins','shell_tool','multi_agent')):errors.append('native_isolation_changed')
+        calls=[]
+        for line in (root/'client.jsonl').read_text().splitlines():
+            row=json.loads(line);method=row.get('method');params=row.get('params') or {}
+            if method in {'thread/start','turn/start'}:calls.append(row)
+            if method=='thread/start':
+                if params.get('allowProviderModelFallback') is not False or params.get('model')!=profile['id'] or params.get('serviceTier')!='default':errors.append('thread_profile')
+                if params.get('developerInstructions')!=(root/'system.txt').read_text().removesuffix('\n'):errors.append('role_instructions_changed')
+                tools=json.loads((root/'tools.json').read_text());active={x['name']:x for x in tools}
+                registered={x['name']:x for x in params.get('dynamicTools',[])}
+                if any(registered.get(k)!=v for k,v in active.items()):errors.append('role_tool_catalog_changed')
+            if method=='turn/start':
+                for item in params.get('input',[]):
+                    if item.get('type')!='text' or hashlib.sha256(item.get('text','').encode()).hexdigest() not in data.get('allowed_user_message_sha256',[]):errors.append('unbound_work_input')
+            if method=='turn/start' and (params.get('model')!=profile['id'] or params.get('effort')!=profile['reasoning_effort'] or params.get('serviceTierForTurn')!='default'):errors.append('turn_profile')
+        # A reused role has its original registration in its immutable ancestor logs.
+        if not calls:errors.append('no_native_work_dispatched')
     if hashlib.sha256((root/'prompt.txt').read_text().removesuffix('\n').encode()).hexdigest() not in data.get('allowed_user_message_sha256',[]):errors.append('unbound_initial_prompt')
     shared=None
     manifest=root/'execution-manifest.json'
@@ -242,8 +264,13 @@ def audit(directory, *, write_receipt=True):
                 if not path.is_relative_to((root/'harness-snapshot').resolve()) or hashlib.sha256(path.read_bytes()).hexdigest()!=digest:errors.append('role_rule_changed')
             except OSError:errors.append('role_rule_changed')
         if bound.get('model_selection')!=profile:errors.append('manifest_profile_changed')
-        declared_native=bound.get('resolved_environment',{}).get('codex')
-        if declared_native and 'code_mode_host' in declared_native and data.get('native_components')!=declared_native:
+        environment=bound.get('resolved_environment',{})
+        carrier=data.get('native_components',{}).get('carrier','codex')
+        declared_native=environment.get(carrier)
+        if (bound.get('transport',transport_id)!=transport_id
+                or (acp and not declared_native) or (not acp and carrier!='codex')
+                or ((acp or declared_native and 'code_mode_host' in declared_native)
+                    and data.get('native_components')!=declared_native)):
             errors.append('native_components_changed')
         shared=bound.get('acceptance_contract')
         if bound.get('arm')=='yui' and (bound.get('artifact_contract')=='nl0' or bound.get('phase','').startswith('audit-a')) and not shared:errors.append('shared_acceptance_authority_missing')
@@ -256,8 +283,9 @@ def audit(directory, *, write_receipt=True):
                 if authority.metadata()!=shared or authority.instructions() not in (root/'system.txt').read_text():errors.append('shared_acceptance_authority_binding')
             except (ValueError,KeyError,OSError):errors.append('shared_acceptance_authority_binding')
         if hashlib.sha256((root/'system.txt').read_text().removesuffix('\n').encode()).hexdigest()!=data.get('role_system_sha256'):errors.append('role_instructions_changed')
-    result={'status':'NATIVE-CODEX-CONTEXT-CHECK-PASSED' if not errors else 'VALIDATION_FAILED',
-        'errors':errors,'transport':TRANSPORT,'configured_model':profile['id'],
+    passed='NATIVE-ACP-CONTEXT-CHECK-PASSED' if acp else 'NATIVE-CODEX-CONTEXT-CHECK-PASSED'
+    result={'status':passed if not errors else 'VALIDATION_FAILED',
+        'errors':errors,'transport':transport_id,'configured_model':profile['id'],
         'acceptance_contract':shared,'allowed_tools':[t['name'] for t in json.loads((root/'tools.json').read_text())],
         'requested_service_tier':'default','actual_model_ids':[],
         'standard_tier_verified':False,'terminal_service_tiers':[],

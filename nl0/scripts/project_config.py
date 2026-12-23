@@ -9,6 +9,7 @@ from tempfile import NamedTemporaryFile
 
 CORE = Path(__file__).resolve().parents[2]
 NAME = 'yui-config.json'
+PROJECT_FILE = Path('.yui')/NAME
 STAGES = ('2basis', 'nl0', 'audit-a', 'nl02lean', 'audit-b', 'b2lean')
 _active = ContextVar('yui_project_configuration', default=None)
 _stage = ContextVar('yui_project_stage', default=None)
@@ -84,6 +85,24 @@ def set_groups(config, profiles):
     config['phase_models']['nl0_to_lean'] = dict(profiles['lean'])
 
 
+def defaults(carrier, config):
+    if carrier == 'codex':
+        return groups(config)
+    # Explicit initial choices, qualified by a real submit_draft during setup.
+    model, effort = {'agy': ('gemini-4-neon', 'high'),
+                     'opencode': ('opencode/big-pickle', 'none')}[carrier]
+    return {k:dict(v, id=model, reasoning_effort=effort) for k,v in groups(config).items()}
+
+
+def project_file(directory):
+    directory = Path(directory).expanduser().resolve()
+    path = directory/PROJECT_FILE
+    if path.parent.is_symlink():
+        raise ValueError('Project .yui must be a real directory')
+    legacy = directory/NAME
+    return legacy if os.path.lexists(legacy) and not os.path.lexists(path) else path
+
+
 def lean_process_limit(lean):
     # Older projects omit this setting. Resolve it without rewriting their files.
     value = lean.get('max_processes', 5)
@@ -103,7 +122,9 @@ def validate(config):
     import concurrency
     from runtime_config import time_limit, validate_profile
     factory = json.loads(template().read_bytes())
-    if (not isinstance(config, dict) or set(config) != set(factory)
+    import local_config
+    if (not isinstance(config, dict) or set(config) | {'carrier'} != set(factory)
+            or config.get('carrier','codex') not in local_config.rules.CARRIERS
             or type(config['version']) is not int or config['version'] != 1):
         raise ValueError('Invalid project configuration fields or version')
     for key in ('phase_models','stages','timeouts','lean','owner_observation'):
@@ -149,31 +170,34 @@ def directory_for(input_file):
     for parent in (directory, *directory.parents):
         if parent.parent == parent or (parent == Path.home() and parent != directory):
             break
-        if os.path.lexists(parent/NAME):
+        if os.path.lexists(parent/PROJECT_FILE) or os.path.lexists(parent/NAME):
             return parent
         if (parent/'.git').exists():
             break
     return directory
 
 
-def open_project(directory, *, profiles=None, model_overrides=None, workers=None, seconds=None):
+def open_project(directory, *, profiles=None, model_overrides=None, workers=None, seconds=None, carrier=None):
     """Create once without clobbering another prepare or a user-edited file."""
     import local_config
     directory = Path(directory).expanduser().resolve(strict=True)
     if not directory.is_dir() or directory.is_relative_to(CORE):
         raise ValueError('Choose a project directory outside the installed Yui skill')
-    path = directory/NAME
+    path = project_file(directory)
     if not path.exists() and not path.is_symlink():
         config = json.loads(template().read_bytes())
-        local = local_config.current() if profiles is None else None
-        bases = profiles or (local['profiles'] if local else groups(config))
+        config['carrier'] = carrier or local_config.carrier()
+        with local_config.select(config['carrier']):
+            local = local_config.current() if profiles is None else None
+        bases = profiles or (local['profiles'] if local else defaults(config['carrier'], config))
         set_groups(config, {k:{**v, **(model_overrides or {}).get(k,{})} for k,v in bases.items()})
         if workers is not None:
             config['max_concurrency'] = workers
         if seconds is not None:
             config['timeouts']['case_seconds'] = seconds
         validate(config)
-        with NamedTemporaryFile(dir=directory, prefix='.'+NAME+'-', delete=False) as tmp:
+        path.parent.mkdir(exist_ok=True)
+        with NamedTemporaryFile(dir=path.parent, prefix='.'+NAME+'-', delete=False) as tmp:
             candidate = Path(tmp.name)
             try:
                 tmp.write((json.dumps(config,indent=2)+'\n').encode())
@@ -186,11 +210,15 @@ def open_project(directory, *, profiles=None, model_overrides=None, workers=None
                 candidate.unlink(missing_ok=True)
     if path.is_symlink() or not path.is_file():
         raise ValueError('Expected a regular project configuration file: '+str(path))
-    return validate(json.loads(path.read_bytes()))
+    config = validate(json.loads(path.read_bytes()))
+    if carrier and carrier != config.get('carrier','codex'):
+        raise ValueError('Carrier differs from '+str(path)+'. Use a separate --project-dir or edit carrier and profiles together.')
+    return config
 
 
 def effective(config, profiles, workers, seconds):
     result = deepcopy(config)
+    result.setdefault('carrier','codex')
     result['lean']['max_processes'] = lean_process_limit(config['lean'])
     result['lean']['refine_audited_graph'] = refine_audited_graph(config['lean'])
     set_groups(result, profiles)

@@ -1,4 +1,4 @@
-"""Locate and bind the selected Codex installation's local Code Mode helper."""
+"""Bind the selected CLI and the extra components needed by Codex."""
 from pathlib import Path
 import hashlib
 import json
@@ -35,6 +35,12 @@ def resolve(binary, version):
 
 
 def verify(binding):
+    if 'carrier' in binding:
+        binary = Path(binding['binary_path'])
+        if (binding['carrier'] not in ('agy','opencode') or not os.access(binary, os.X_OK)
+                or digest(binary) != binding['sha256']):
+            raise ValueError('Bound ACP component changed: '+str(binary))
+        return binding
     for row in [{'path':binding['binary_path'],'sha256':binding['sha256']},binding['code_mode_host'],
                 *([binding['package_manifest']] if binding.get('package_manifest') else [])]:
         path=Path(row['path'])

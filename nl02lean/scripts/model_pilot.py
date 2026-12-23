@@ -723,6 +723,7 @@ class Stage(carrier.NativeCarrier):
         """Reap the owned process group without releasing the saved workspace."""
         if self.proc is None or getattr(self,'_carrier_stopped',False):return
         self._closing_carrier=True
+        if self.acp:self.acp.bridge.close()
         if getattr(self,'execution',None):
             stopped=self.execution.stop_process(self.proc)
         else:
@@ -798,6 +799,7 @@ class Stage(carrier.NativeCarrier):
                 files.extend({'path':'nl02lean/bank/'+row['path'],'sha256':row['sha256']}
                              for row in self.native_timeout_snapshot['files'])
             ir.write(self.logs/'execution-manifest.json',{'model':self.model,'model_selection':self.model_selection,'effort':self.model_selection['reasoning_effort'],'speed':self.model_selection['speed'],
+                'transport':__import__('native_client').transport(),
                 'arm':self.instruction_arm,'phase':self.mode,'runtime_files':files,
                 'native_timeout_policy':self.timeout_policy_metadata(),
                 'background_note_policy':self.background_note_policy,
@@ -827,11 +829,7 @@ class Stage(carrier.NativeCarrier):
         try:
             if self.proc is None:
                 self.start_process()
-                inventory = self.rpc('skills/list',{'cwds':[str(self.work/'input')],'forceReload':True})
-                ir.write(self.logs/'skills-inventory.json',inventory)
-                thread = self.rpc('thread/start',__import__('native_client').thread_parameters(self))
-                __import__('native_client').verify_thread(self,thread)
-                self.thread_id = thread['thread']['id']
+                self.open_session()
             elif self.proc.poll() is not None:
                 raise RuntimeError('Retained role carrier exited; preserve its checkpoint, do not restart silently')
             result['role_session']=getattr(self,'role_session',None)
@@ -946,12 +944,9 @@ class Stage(carrier.NativeCarrier):
                         else:result['execution_health']='FAULT';result['execution_fault']='Native context readback failed'
                 except (ValueError,KeyError,OSError) as error:
                     result['execution_health']='FAULT';result['execution_fault']='Native context readback error: '+str(error)
-                result['transport']='native-codex-stdio-v1'
-                result['native_turns']=self.api_calls
-                result['api_calls']=None
             if result.get('task_outcome')=='MODEL_BUDGET_EXHAUSTED' and result['execution_health']=='FAULT':
                 result['task_outcome']='UNFINISHED_WITH_EXECUTION_FAULT'
-            result['transport']='native-codex-stdio-v1'
+            result['transport']=__import__('native_client').transport()
             result['native_turns']=self.api_calls
             result['api_calls']=None
             from execution_health import qualification

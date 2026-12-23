@@ -115,7 +115,9 @@ def provider(directory, profiles):
     from clean_stage import ArtifactStage
     from execution_state import Cancelled
     from runtime_config import use_profiles
-    metadata=provider_metadata(profiles)
+    from local_config import carrier
+    metadata=(provider_metadata(profiles) if carrier()=='codex' else
+              {'method':'ACP session configuration readback','carrier':carrier()})
     completed=[];seen=set()
     for role,profile in profiles.items():
         identity=json.dumps(profile,sort_keys=True)

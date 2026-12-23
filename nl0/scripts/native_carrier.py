@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Isolated native Codex sessions managed through official stdio interfaces.
+"""Isolated native sessions managed through official stdio interfaces.
 
-Codex owns model networking and context management. Dynamic
+Each CLI owns model networking and context management. Dynamic
 tools expose only the task, the pinned mathlib, and a sandboxed Lean checker.
 No API keys, bearer tokens, or authorization headers are written into logs.
 """
@@ -86,6 +86,8 @@ class NativeEventTimeout(TimeoutError):
 
 class NativeCarrier:
     """Shared native-session methods; concrete stages supply inputs and validators."""
+    acp = None
+
     @property
     def model(self):
         return self.model_selection['id'] if hasattr(self, 'model_selection') else MODEL
@@ -151,12 +153,23 @@ class NativeCarrier:
     def send(self, method: str, params: dict | None = None) -> int:
         self.rpc_id += 1
         msg = {'id': self.rpc_id, 'method': method, 'params': params or {}}
+        if self.acp:msg['jsonrpc']='2.0'
         if method == 'turn/start':
             self.active_turn_id = None
             self.pending_turn_start_id = self.rpc_id
         self.proc.stdin.write(json.dumps(msg, ensure_ascii=False) + '\n'); self.proc.stdin.flush()
+        if method=='session/new':
+            msg={**msg,'params':{**params,'mcpServers':[{**self.acp.bridge.descriptor,'url':'loopback:redacted'}]}}
         append(self.logs / 'client.jsonl', msg)
         return self.rpc_id
+
+    def reply_tool(self, msg, response):
+        deliver = msg.get('_mcp_reply')
+        if deliver:
+            deliver(response)
+        else:
+            self.proc.stdin.write(json.dumps(response,ensure_ascii=False)+'\n')
+            self.proc.stdin.flush()
 
     def receive_until(self, predicate, deadline: float | None, *, handoff=None):
         while True:
@@ -182,10 +195,16 @@ class NativeCarrier:
                     msg = self.inbox.get(timeout=1 if deadline is None else max(0, min(1, deadline - time.monotonic())))
             except queue.Empty:
                 if draining:break
-                if self.proc.poll() is not None: raise RuntimeError('Codex 传输进程提前结束。')
+                if self.proc.poll() is not None: raise RuntimeError('Native carrier 传输进程提前结束。')
                 continue
             self.check_runtime_state()
-            if not __import__('native_client').observe(self,msg):continue
+            if self.acp:
+                msg=self.acp.consume(msg)
+                if msg is None:continue
+            if not __import__('native_client').observe(self,msg):
+                if self.acp and callable(msg.get('_mcp_reply')):
+                    self.reply_tool(msg,{'error':{'code':-32800,'message':'Expired tool call'}})
+                continue
             # A queued notification cannot change the turn named by the interrupt.
             if msg.get('method') == 'turn/started' and handoff is None:
                 self.active_turn_id = msg.get('params', {}).get('turn', {}).get('id')
@@ -202,9 +221,8 @@ class NativeCarrier:
                         or getattr(self, '_stopping', False) and getattr(self,'native_infrastructure_fault',None)):
                     # A completed call can race with the protective interrupt.
                     # Do not execute it after deciding to preserve an unfinished attempt.
-                    self.proc.stdin.write(json.dumps({'id': msg['id'], 'error': {
-                        'code': -32800, 'message': 'Cancelled after a recorded protective output/protocol stop'}})+'\n')
-                    self.proc.stdin.flush()
+                    self.reply_tool(msg,{'id':msg['id'],'error':{
+                        'code':-32800,'message':'Cancelled after a recorded protective output/protocol stop'}})
                     append(self.logs/'model-output-events.jsonl', {'event': 'LATE_TOOL_NOT_EXECUTED',
                         'tool': msg.get('params', {}).get('tool')})
                     continue
@@ -228,9 +246,8 @@ class NativeCarrier:
                         else:result = self.dispatch(params['tool'], params['arguments'])
                     except CaseDeadlineExceeded:
                         self.budget_exhausted=True
-                        self.proc.stdin.write(json.dumps({'id':msg['id'], 'error':{
-                            'code':-32800,'message':'Explicit whole-case budget exhausted'}})+'\n')
-                        self.proc.stdin.flush()
+                        self.reply_tool(msg,{'id':msg['id'],'error':{
+                            'code':-32800,'message':'Explicit whole-case budget exhausted'}})
                         raise
                     finally:
                         self.active_tool_call=None
@@ -257,7 +274,7 @@ class NativeCarrier:
                     # its tool result. Sending the interrupt first prevents the
                     # successful result from launching an unnecessary model call.
                     # The artifact is already durable in the tool/controller logs.
-                    if self.active_turn_id:
+                    if self.active_turn_id and not self.acp:
                         self.handoff_interrupt = self.send('turn/interrupt', {
                             'threadId':self.thread_id,'turnId':self.active_turn_id})
                 response = {'id': msg['id'], 'result': {'success': 'error' not in result,
@@ -269,7 +286,7 @@ class NativeCarrier:
                         response['result']['contentItems'].append({'type':'inputImage',
                             'imageUrl':'data:image/png;base64,'+base64.b64encode(image).decode('ascii')})
                         pdf_delivery = {key:result[key] for key in ('pdf_sha256','pdf_page','image_sha256')}
-                self.proc.stdin.write(json.dumps(response, ensure_ascii=False) + '\n'); self.proc.stdin.flush()
+                self.reply_tool(msg,response)
                 if pdf_delivery:
                     self.pdf_page_receipts[page] = result
                     self.pending_pdf_image = None
@@ -277,7 +294,7 @@ class NativeCarrier:
                 append(self.logs/'request-lifecycle.jsonl',{'event':'TOOL_RESULT_DELIVERED',
                     'call_id':params['callId'],'tool':params['tool'],'at_utc':delivered_at,
                     **({'pdf_image':pdf_delivery} if pdf_delivery else {}),
-                    'delivery_boundary':'actual tool response flushed to native carrier stdin'})
+                    'delivery_boundary':('MCP response flushed to loopback' if self.acp else 'actual tool response flushed to native carrier stdin')})
                 if execution:
                     execution.task(self.execution_task,last_tool_result_at_utc=delivered_at,
                         activity='TOOL_RESULT_DELIVERED',
@@ -329,10 +346,7 @@ class NativeCarrier:
         if 'error' in msg: raise RuntimeError(json.dumps(msg['error'], ensure_ascii=False))
         return msg.get('result', {})
 
-    def start_process(self) -> None:
-        lock=__import__('runtime_config').host_tools()
-        from native_runtime import for_stage
-        for_stage(self.logs,lock['codex'])
+    def codex_command(self,lock,env):
         state=self.work/'state'
         for name in ('auth.json','models_cache.json'):
             source=__import__('runtime_config').auth_home()/name
@@ -348,12 +362,36 @@ class NativeCarrier:
             'role_system_sha256':hashlib.sha256(self.system.encode()).hexdigest(),
             'retry_scope':'Python retries failed native work requests; native request/stream retries configured to zero.',
             'network_owner':'official Codex client; no Yui relay'},indent=2)+'\n')
-        env={'PATH':'/usr/bin:/bin','HOME':str(self.work/'home'),'CODEX_HOME':str(state),
+        env['CODEX_HOME']=str(state)
+        return [lock['codex']['binary_path'],'app-server','--stdio']
+
+    def open_session(self):
+        if self.acp:
+            return self.acp.open()
+        import native_client
+        inventory = self.rpc('skills/list',{'cwds':[str(self.work/'input')],'forceReload':True})
+        (self.logs/'skills-inventory.json').write_text(json.dumps(inventory,indent=2)+'\n')
+        thread=self.rpc('thread/start',native_client.thread_parameters(self))
+        native_client.verify_thread(self,thread)
+        self.thread_id=thread['thread']['id']
+
+    def start_process(self) -> None:
+        lock=__import__('runtime_config').host_tools()
+        from native_runtime import for_stage
+        key=__import__('local_config').rules.carrier_key(lock)
+        for_stage(self.logs,lock[key])
+        env={'PATH':'/usr/bin:/bin','HOME':str(self.work/'home'),
              'TMPDIR':str(self.work/'tmp'),'LANG':'en_US.UTF-8'}
-        for key in ('HTTP_PROXY','HTTPS_PROXY','ALL_PROXY','NO_PROXY','http_proxy','https_proxy','all_proxy','no_proxy'):
-            if key in os.environ:env[key]=os.environ[key]
-        command=[lock['codex']['binary_path'],'app-server','--stdio']
-        profile=self.work/'transport.sb';profile.write_text(transport_sandbox_profile(self.work))
+        for var in ('HTTP_PROXY','HTTPS_PROXY','ALL_PROXY','NO_PROXY','http_proxy','https_proxy','all_proxy','no_proxy'):
+            if var in os.environ:env[var]=os.environ[var]
+        profile=self.work/'transport.sb'
+        if key=='codex':
+            command=self.codex_command(lock,env)
+            profile.write_text(transport_sandbox_profile(self.work))
+        else:
+            import acp_client
+            command,policy=acp_client.launch(self,lock[key],env)
+            profile.write_text(policy)
         shutil.copyfile(profile,self.logs/'transport-sandbox.sb')
         command=['/usr/bin/sandbox-exec','-f',str(profile)]+command
         with (self.logs/'transport-stderr.log').open('w') as error_log:
@@ -370,7 +408,7 @@ class NativeCarrier:
                     if not isinstance(msg,dict):raise ValueError('Native JSON RPC event must be an object')
                     append(self.logs/'events.jsonl',msg);self.inbox.put(msg)
                 if not getattr(self,'_resources_released',False) and not getattr(self,'_closing_carrier',False):
-                    raise EOFError('Native Codex stdout closed unexpectedly')
+                    raise EOFError('Native carrier stdout closed unexpectedly')
             except Exception as error:
                 self.carrier_reader_fault={'code':'harness_bug','layer':'carrier_stdout',
                     'message':str(error),'exception_type':type(error).__name__}
@@ -378,6 +416,9 @@ class NativeCarrier:
                 except OSError as logging_error:self.carrier_reader_fault['evidence_error']=str(logging_error)
                 self.inbox.put({'controller_reader_fault':True})
         self.reader_thread=threading.Thread(target=reader,daemon=True);self.reader_thread.start()
+        if key!='codex':
+            self.acp=acp_client.Session(self,key)
+            return
         self.rpc('initialize',{'clientInfo':{'name':'yui','version':self.harness_version},
                               'capabilities':{'experimentalApi':True}})
         self.proc.stdin.write(json.dumps({'method':'initialized'})+'\n');self.proc.stdin.flush()
@@ -401,10 +442,13 @@ class NativeCarrier:
                 generation=self.native_turn_generation
             self.api_calls=getattr(self,'api_calls',0)+1
             self.last_native_error=None
-            started = self.rpc('turn/start', {'threadId': self.thread_id, 'model': self.model, 'effort': getattr(self, 'model_selection', {}).get('reasoning_effort', 'high'),
-                'input': [{'type': 'text', 'text': message}], 'environments': [],'serviceTierForTurn':'default'},
-                seconds=30 if deadline is None else min(30, max(0.001, deadline - time.monotonic())))
-            self.active_turn_id = started.get('turn', {}).get('id')
+            if self.acp:
+                self.active_turn_id=self.acp.begin(message)
+            else:
+                started = self.rpc('turn/start', {'threadId': self.thread_id, 'model': self.model, 'effort': getattr(self, 'model_selection', {}).get('reasoning_effort', 'high'),
+                    'input': [{'type': 'text', 'text': message}], 'environments': [],'serviceTierForTurn':'default'},
+                    seconds=30 if deadline is None else min(30, max(0.001, deadline - time.monotonic())))
+                self.active_turn_id = started.get('turn', {}).get('id')
             done = self.receive_until(lambda msg: getattr(self,'submission_closed',False) or
                 (msg.get('method')=='turn/completed' and (not self.active_turn_id
                  or msg.get('params',{}).get('turn',{}).get('id')==self.active_turn_id)), deadline)
@@ -534,7 +578,10 @@ class NativeCarrier:
             'request_number': self.api_calls})
         handoff = ({} if pending and self._closing_proof
                    and reason in {'ACCEPTED_ARTIFACT','QUALIFIED_PROOF_DEFECT'} else None)
-        if pending:
+        if self.acp:
+            self.acp.cancel()
+            if self._closing_proof:handoff={}
+        elif pending:
             reply=self.receive_until(lambda m:'method' not in m and m.get('id')==pending,
                                      time.monotonic()+15, handoff=handoff)
             self.handoff_interrupt=None

@@ -175,7 +175,7 @@ class Checkpoint:
         for label,job_record in (('previous',self.job),('current',job)):
             components = job_record['native_components']
             carrier[label] = {'version':components['version'],'sha256':components['sha256'],
-                              'code_mode_host_sha256':components['code_mode_host']['sha256'],
+                              'code_mode_host_sha256':(components.get('code_mode_host') or {}).get('sha256'),
                               'package_manifest_sha256':(components.get('package_manifest') or {}).get('sha256')}
         record = {'version':VERSION,'origin':original,'carrier':carrier,'deadline':self.deadline,
                   'current_run_id':job['run_id'], 'current_directory':str(root),
@@ -195,7 +195,8 @@ def prepare(previous, *, output=None):
     with jobs.scientific_context(old):
         jobs._validate(old, verify_host=False)
         checkpoint = Checkpoint(root,old)
-    local = local_config.current()
+    with local_config.select(old['native_components'].get('carrier','codex')):
+        local = local_config.current()
     if (local is None or local.get('version') != local_config.rules.VERSION
             or local.get('mode') != 'lean'):
         raise local_config.rules.SetupRequired('Run Yui setup in Lean mode for the new carrier')
