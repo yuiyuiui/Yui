@@ -88,10 +88,22 @@ def set_groups(config, profiles):
 def defaults(carrier, config):
     if carrier == 'codex':
         return groups(config)
-    # Explicit initial choices, qualified by a real submit_draft during setup.
+    # An OpenCode connection check never chooses a provider for another project.
     model, effort = {'agy': ('gemini-4-neon', 'high'),
-                     'opencode': ('opencode/big-pickle', 'none')}[carrier]
+                     'opencode': (None, 'none')}[carrier]
     return {k:dict(v, id=model, reasoning_effort=effort) for k,v in groups(config).items()}
+
+
+def selected_profiles(bases, track):
+    """Keep the two-slot run format without asking for an unused phase."""
+    from runtime_config import validate_profile
+    selected = dict(bases)
+    for group, profile in bases.items():
+        if profile['id'] is None:
+            if track=='full' or group==('nl0' if track=='nl0' else 'lean'):
+                raise ValueError(f'Choose an OpenCode provider/model for {group} in the project or pass --{group}-model')
+            selected[group] = bases['lean' if group=='nl0' else 'nl0']
+    return {key:validate_profile(value) for key,value in selected.items()}
 
 
 def project_file(directory):
@@ -118,27 +130,33 @@ def refine_audited_graph(lean):
     return value
 
 
-def validate(config):
+def validate(config, *, draft=False):
     import concurrency
     from runtime_config import time_limit, validate_profile
     factory = json.loads(template().read_bytes())
     import local_config
-    if (not isinstance(config, dict) or set(config) | {'carrier'} != set(factory)
+    if (not isinstance(config, dict) or ((set(config) - {'session_template'}) | {'carrier'}) != set(factory)
             or config.get('carrier','codex') not in local_config.rules.CARRIERS
             or type(config['version']) is not int or config['version'] != 1):
         raise ValueError('Invalid project configuration fields or version')
+    if 'session_template' in config:
+        if config.get('carrier')!='opencode':
+            raise ValueError('Only OpenCode projects use session_template')
+        from acp_client import session_template
+        session_template(config)
     for key in ('phase_models','stages','timeouts','lean','owner_observation'):
         if not isinstance(config[key],dict):
             raise ValueError('Expected an object for '+key)
     if set(config['phase_models']) != {'nl0_to_lean'} or set(config['stages']) - set(STAGES):
         raise ValueError('Unknown project stage or model group')
     bases = groups(config)
+    unset = draft and config.get('carrier')=='opencode'
     for base in bases.values():
-        validate_profile(base)
+        validate_profile(base,allow_unset=unset)
     for name, fields in config['stages'].items():
         if not isinstance(fields, dict):
             raise ValueError('Expected model settings for '+name)
-        validate_profile({**bases['nl0'], **fields})
+        validate_profile({**bases['nl0'], **fields},allow_unset=unset and 'id' not in fields)
     concurrency.resolve(config['max_concurrency'])
     limits = config['timeouts']
     optional = {'initial_native_seconds':'native_seconds', 'initial_export_seconds':'whole_file_seconds'}
@@ -187,15 +205,17 @@ def open_project(directory, *, profiles=None, model_overrides=None, workers=None
     if not path.exists() and not path.is_symlink():
         config = json.loads(template().read_bytes())
         config['carrier'] = carrier or local_config.carrier()
+        if config['carrier']=='opencode':
+            config['session_template'] = {}
         with local_config.select(config['carrier']):
-            local = local_config.current() if profiles is None else None
+            local = local_config.current() if profiles is None and config['carrier']!='opencode' else None
         bases = profiles or (local['profiles'] if local else defaults(config['carrier'], config))
         set_groups(config, {k:{**v, **(model_overrides or {}).get(k,{})} for k,v in bases.items()})
         if workers is not None:
             config['max_concurrency'] = workers
         if seconds is not None:
             config['timeouts']['case_seconds'] = seconds
-        validate(config)
+        validate(config,draft=True)
         path.parent.mkdir(exist_ok=True)
         with NamedTemporaryFile(dir=path.parent, prefix='.'+NAME+'-', delete=False) as tmp:
             candidate = Path(tmp.name)
@@ -210,9 +230,24 @@ def open_project(directory, *, profiles=None, model_overrides=None, workers=None
                 candidate.unlink(missing_ok=True)
     if path.is_symlink() or not path.is_file():
         raise ValueError('Expected a regular project configuration file: '+str(path))
-    config = validate(json.loads(path.read_bytes()))
+    config = validate(json.loads(path.read_bytes()),draft=True)
     if carrier and carrier != config.get('carrier','codex'):
         raise ValueError('Carrier differs from '+str(path)+'. Use a separate --project-dir or edit carrier and profiles together.')
+    return config
+
+
+def connection_project(directory, *, lean=True):
+    """Read an explicitly selected project without initializing one during a probe."""
+    import local_config
+    if local_config.carrier()!='opencode':
+        raise ValueError('Project connection checks require --carrier opencode')
+    path = project_file(directory)
+    if path.is_symlink() or not path.is_file():
+        raise ValueError('Initialize the project with init-config before checking its connection')
+    config = validate(json.loads(path.read_bytes()),draft=True)
+    if config.get('carrier')!='opencode':
+        raise ValueError('Select an OpenCode project for this connection check')
+    set_groups(config,selected_profiles(groups(config),'full' if lean else 'nl0'))
     return config
 
 

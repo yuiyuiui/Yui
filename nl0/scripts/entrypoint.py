@@ -6,7 +6,7 @@ import subprocess
 import sys
 
 from controller_common import CORE, write
-from runtime_config import validate_profile, auth_home
+from runtime_config import auth_home
 import jobs
 import project_config
 import local_config
@@ -20,7 +20,7 @@ def parsers(commands):
         p=commands.add_parser(name,help='Organize arbitrary supplied proof(s); outputs stay beside each problem')
         p.add_argument('--carrier',choices=local_config.rules.CARRIERS)
         p.add_argument('problems',nargs='+',type=Path)
-        p.add_argument('--project-dir',type=Path,help='Explicit project directory for yui-config.json (otherwise reuse the nearest project file)')
+        p.add_argument('--project-dir',type=Path,help='Project directory, required for custom OpenCode provider definitions')
         p.add_argument('--track',choices=sorted(jobs.TRACKS),required=True)
         p.add_argument('--formalization',choices=['conditional','unconditional'],default='conditional',
                        help='Lean goal; unconditional adds 2basis and final b2lean closure to track=full')
@@ -121,7 +121,8 @@ def profiles(args, configuration=None):
     else:
         bases=project_config.groups(configuration)
     overrides=model_overrides(args)
-    return {phase:validate_profile({**base,**overrides[phase]}) for phase,base in bases.items()}
+    return project_config.selected_profiles(
+        {phase:{**base,**overrides[phase]} for phase,base in bases.items()},args.track)
 
 
 def proof_workers(args, default='auto'):
@@ -283,7 +284,10 @@ def dispatch(args):
             config=project_config.open_project(directory,carrier=args.carrier,model_overrides=model_overrides(args),
                 workers=proof_workers(args) if args.max_concurrency is not None else None,
                 seconds=args.time_budget_seconds)
-            configurations[problem]=(directory,config)
+            # A discovered ancestor must not choose a new endpoint for a saved login.
+            if config.get('session_template',{}).get('providers') and not args.project_dir:
+                raise ValueError('Review the OpenCode provider settings and select --project-dir '+str(directory))
+            configurations[problem]=(directory,config,profiles(args,config))
         import lean_environment
         explicit = any(getattr(args,key,None) is not None for key in (
             'lean_root','mathlib_root','lean_version','mathlib_version'))
@@ -295,7 +299,7 @@ def dispatch(args):
                 selections[str(problem)]=selection
         settings=[]
         for problem in args.problems:
-            directory,config=configurations[problem]
+            directory,config,chosen=configurations[problem]
             name=config.get('carrier','codex')
             with local_config.select(name):
                 selected_environment = (lean_environment.resolve(lean_root=getattr(args,'lean_root',None),
@@ -307,7 +311,6 @@ def dispatch(args):
                 for specification in getattr(args,'lean_library',[]):
                     configured=[row for row in local['libraries'] if row['name']==str(specification)] if local and 'libraries' in local else []
                     libraries.append(Path(configured[0]['specification']['path']) if configured else specification)
-                chosen=profiles(args,config)
                 workers=proof_workers(args,config['max_concurrency'])
                 settings.append({'configuration':str(project_config.project_file(directory)),'carrier':name,
                                  'profiles':chosen,'stages':config['stages'],'max_concurrency':workers})

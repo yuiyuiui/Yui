@@ -60,6 +60,14 @@ Select the invoking client for new projects and setup with `--carrier codex`,
 `--carrier agy` (Antigravity CLI) or `--carrier opencode`, unless the user
 chooses another. Check `doctor` with the same flag. Use the existing project
 selection when present. Never change a project's carrier implicitly.
+For each new project, the foreground owner checks how the chosen client
+reaches the requested models. OpenCode has no default provider or model.
+If an active phase has a null model ID, ask the user which `provider/model`
+to use unless they already specified one. Never infer the choice from setup
+or a different project. Prepare and verify the
+[project session template](nl0/references/operation.md#opencode-session-template)
+before dispatch. Do this in the current conversation. Keep credentials in
+the client and leave personal instructions, plugins and history out.
 Use the selected carrier's checked default for formalization by
 omitting Lean and Mathlib version and path options on `prepare` and `run`.
 Pass [per-run overrides](nl0/references/lean-environments.md) when the user

@@ -36,7 +36,7 @@ class ArtifactStage(pilot.Stage):
                  kind='json', case_id=None, check_handoff=None, require_refinement=True, source_pdf_root=None):
         logs=Path(logs).resolve()
         local_review=(phase in {'audit-a-packet-replay','nl0-local-repair'} and budget is not None and budget.role=='audit_r')
-        local_diagnosis=phase=='interface-proof-diagnosis' and budget is not None and budget.role=='proof'
+        local_diagnosis=phase=='interface-proof-diagnosis' and budget is not None and budget.role in {'proof','foundation'}
         frontier = phase=='basis-frontier' and budget is not None and budget.role=='foundation'
         if not (local_review or local_diagnosis or frontier):
             budget = pilot.concurrency.serial_budget(budget)

@@ -6,6 +6,7 @@ import json
 import re
 import subprocess
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from acp_mcp import Bridge, SERVER
 
@@ -51,6 +52,77 @@ def provider(model):
     return name
 
 
+def check_definition(value):
+    """Keep connection secrets and external file/environment substitutions out of snapshots."""
+    if isinstance(value,dict):
+        for key,child in value.items():
+            field = re.sub(r'[^a-z0-9]', '', key.lower())
+            if (field in {'auth','authorization','headers','credentials','password','secret','token','key'}
+                    or field.endswith(('apikey','accesstoken','refreshtoken','clientsecret'))):
+                raise ValueError('Use OpenCode login for credentials, not session_template')
+            if field in {'baseurl','url','endpoint'}:
+                url = urlsplit(child) if isinstance(child,str) else None
+                if not (url and url.hostname and url.scheme in {'http','https'} and
+                        url.username is None and not url.query and not url.fragment):
+                    raise ValueError('Use a service URL without embedded credentials, query or fragment')
+            check_definition(child)
+    elif isinstance(value,list):
+        for child in value:
+            check_definition(child)
+    elif isinstance(value,str) and ('{file:' in value or '{env:' in value):
+        raise ValueError('Session definitions must be self-contained')
+
+
+def session_template(config):
+    template = config.get('session_template',{})
+    if not isinstance(template,dict) or set(template)-{'providers','accounts'}:
+        raise ValueError('Expected only OpenCode providers and account labels in session_template')
+    definitions, accounts = template.get('providers',{}), template.get('accounts',{})
+    if not isinstance(definitions,dict) or not isinstance(accounts,dict):
+        raise ValueError('Expected provider and account objects')
+    for name in definitions.keys() | accounts.keys():
+        if provider(name+'/model') != name:
+            raise ValueError('Invalid OpenCode provider ID')
+    for name,label in accounts.items():
+        if name=='opencode' or not isinstance(label,str) or not label.strip() or label.startswith('-'):
+            raise ValueError('Invalid OpenCode account label')
+    for definition in definitions.values():
+        if not isinstance(definition,dict) or not definition:
+            raise ValueError('Expected an OpenCode provider definition')
+        names = definition.get('env',[])
+        if not isinstance(names,list) or not all(isinstance(n,str) and re.fullmatch(r'[A-Za-z_]\w*',n) for n in names):
+            raise ValueError('OpenCode env may contain variable names only')
+        package = definition.get('package')
+        if package is not None and not (isinstance(package,str) and
+                re.fullmatch(r'@opencode/ai/providers/[a-zA-Z0-9][\w.-]*',package)):
+            raise ValueError('Select a built-in OpenCode provider package')
+        check_definition(definition)
+    return template
+
+
+def project_binding(native, config):
+    """Keep the installation identity. Each job selects its own integrations."""
+    import project_config
+    profiles = [*project_config.groups(config).values(), *config['stages'].values()]
+    names = sorted({provider(p['id']) for p in profiles if 'id' in p})
+    result = dict(native,providers=names)
+    if names != native['providers'] or config.get('session_template'):
+        result.pop('account',None)
+    return result
+
+
+def stage_template(stage):
+    # First-install probes have no frozen job. Keep the reviewed connection
+    # in memory so the machine's setup evidence never becomes a project template.
+    if getattr(stage,'mode',None)=='setup-provider' and hasattr(stage,'probe_template'):
+        return stage.probe_template
+    import project_config
+    raw = project_config.source().read_bytes()
+    if hashlib.sha256(raw).hexdigest()!=stage.model_selection['config_sha256']:
+        raise ValueError('OpenCode project configuration changed before session start')
+    return session_template(json.loads(raw))
+
+
 def connect(binary, name, work, env, account):
     """Only the selected integration crosses a direct pipe between official CLIs."""
     if name=='opencode':
@@ -90,15 +162,19 @@ def launch(stage, native, env):
         env.update(OPENCODE_DISABLE_AUTOUPDATE='1',OPENCODE_DISABLE_PROJECT_CONFIG='1',
                    OPENCODE_DISABLE_CLAUDE_CODE='1',OPENCODE_DISABLE_EXTERNAL_SKILLS='1')
         # Use a fresh private server with no user plugins, history or global projects.
+        template = stage_template(stage)
         name = provider(stage.model)
         if name not in native['providers']:
-            raise ValueError('Select the OpenCode integration explicitly in setup --profiles-file')
+            raise ValueError('Select the OpenCode provider in the project model settings')
         config = work/'state/config/opencode'
         config.mkdir(parents=True)
-        (config/'opencode.json').write_text(json.dumps({
+        isolated = {
             'enabled_providers':[name],'model':stage.model,'small_model':stage.model,
-            'permission':{'*':'deny', SERVER+'_*':'allow'},'autoupdate':False,'snapshot':False}))
-        connect(command[0],name,work,env,native.get('account'))
+            'permission':{'*':'deny', SERVER+'_*':'allow'},'autoupdate':False,'snapshot':False}
+        if name in template.get('providers',{}):
+            isolated['providers'] = {name:template['providers'][name]}
+        (config/'opencode.json').write_text(json.dumps(isolated))
+        connect(command[0],name,work,env,template.get('accounts',{}).get(name,native.get('account')))
     data = json.dumps(settings(key,stage.model_selection),sort_keys=True)
     (stage.logs/CONFIG).write_text(data)
     receipt = {'transport':TRANSPORTS[key],'profile':stage.model_selection,'native_components':native,

@@ -71,6 +71,33 @@ class LocalSetupTests(unittest.TestCase):
         return self.stack.enter_context(patch.object(setup_checks,'provider',side_effect=lambda out,profiles:
             setup_checks.record(out,'provider',{'fixture':'software control, no model request'})))
 
+    def test_opencode_probe_is_required_but_its_model_is_never_a_default(self):
+        args=arguments(carrier='opencode',skill_root=self.args.skill_root)
+        def host_check(out,profiles,account):
+            host=deepcopy(self.value['host'])
+            executable=host.pop('codex')
+            host['opencode']={k:executable[k] for k in ('binary_path','sha256','version')}
+            host['opencode'].update(carrier='opencode',providers=['chosen'],account=account)
+            return host,setup_checks.record(out,'host',{'fixture':'software control'})
+        with patch.object(local_setup,'host_check',side_effect=host_check) as check, \
+             patch.object(setup_checks,'provider',side_effect=lambda out,profiles:
+                setup_checks.record(out,'provider',{'fixture':'software control'})) as probe:
+            result=local_setup.run(args)
+            self.assertEqual(result['status'],'NEEDS_USER_ACTION')
+            check.assert_not_called()
+            probe.assert_not_called()
+            args.profiles_file=self.root/'profiles.json'
+            args.opencode_account='probe only'
+            write(args.profiles_file,{k:dict(p,id='chosen/model') for k,p in self.value['profiles'].items()})
+            ready=local_setup.run(args)
+            self.assertEqual(ready['status'],'READY',ready)
+            self.assertEqual(probe.call_args.args[1]['nl0']['id'],'chosen/model')
+            saved=json.loads((self.root/'.runtime/opencode/local-config.json').read_bytes())
+            self.assertEqual(saved['host']['opencode']['providers'],[])
+            self.assertNotIn('account',saved['host']['opencode'])
+            self.assertTrue(all(p['id'] is None for p in saved['profiles'].values()))
+            local_config.verify(saved)
+
     def test_first_lean_setup_selects_the_exact_release_pair(self):
         expected = lean_pair(self.root/'release', RELEASE_LEAN, RELEASE_MATHLIB)
         old = lean_pair(self.root/'old', '4.32.2', 'e' * 40)

@@ -51,7 +51,7 @@ def carrier_key(host):
     return keys[0]
 
 
-def validate_host(value):
+def validate_host(value, *, installation=False):
     if not isinstance(value, dict) or set(value) != {carrier_key(value), 'ripgrep', 'python', 'auth_home'}:
         raise ValueError('Invalid local host configuration')
     for key in ('auth_home', 'python'):
@@ -74,7 +74,8 @@ def validate_host(value):
                         or native['account'].startswith('-')):
                     raise ValueError('Invalid OpenCode account label')
             names = native.get('providers')
-            if not isinstance(names,list) or not names or not all(isinstance(n,str) and n for n in names):
+            if (not isinstance(names,list) or not all(isinstance(n,str) and n for n in names)
+                    or (not names and (not installation or 'account' in native))):
                 raise ValueError('Missing OpenCode provider selection')
         if set(native) != fields or native['carrier'] != key:
             raise ValueError('Invalid ACP carrier binding')
@@ -111,7 +112,8 @@ def validate_config(value):
         raise ValueError('Unsupported local setup configuration')
     if not isinstance(value['root'], str) or not PurePath(value['root']).is_absolute():
         raise ValueError('Invalid local installation root')
-    validate_host(value['host'])
+    validate_host(value['host'],installation=True)
+    unselected = 'opencode' in value['host'] and not value['host']['opencode']['providers']
     implementation=value['implementation']
     if (not isinstance(implementation,dict) or not implementation
             or any(not isinstance(name,str) or PurePath(name).is_absolute() or '..' in PurePath(name).parts
@@ -121,7 +123,8 @@ def validate_config(value):
         raise ValueError('Setup must select both phase profile slots')
     for profile in value['profiles'].values():
         if (set(profile) != {'id', 'reasoning_effort', 'speed', 'automatic_fallback'}
-                or not isinstance(profile['id'], str) or not profile['id'].strip()
+                or (profile['id'] is not None if unselected else
+                    not isinstance(profile['id'], str) or not profile['id'].strip())
                 or profile['speed'] != 'standard' or profile['automatic_fallback'] is not False
                 or profile['reasoning_effort'] not in {
                     'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'}):

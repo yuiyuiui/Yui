@@ -35,6 +35,10 @@ it under the project directory. To choose the carrier and configure stages
 beforehand, run `python3 -B /path/to/Yui/nl0/scripts/yui.py init-config /path/to/project --carrier opencode`.
 Existing root-level configurations continue to work without migration.
 See [stage settings and project directory selection](nl0/references/operation.md#project-configuration).
+OpenCode starts with `null` model IDs. Tell the same assistant which
+`provider/model` to use for your project. It can set up and test the
+[project connection](nl0/references/operation.md#opencode-session-template)
+before starting. Keep your API key in OpenCode.
 
 ## 4. Real cases
 
@@ -45,8 +49,7 @@ See [stage settings and project directory selection](nl0/references/operation.md
 One macOS installation supports Codex, Antigravity CLI and OpenCode.
 Follow [the local adaptation entry](setup/README.md) for each carrier you use.
 Choose the same carrier for setup, doctor and the first project command.
-For example, after selecting your OpenCode provider and model during setup, use
-`--carrier opencode` on the first run. The other choices are `agy` and `codex`.
+Use `--carrier opencode` for OpenCode. The other choices are `agy` and `codex`.
 Without a selection, a new project uses Codex. Existing projects keep their selection.
 
 The installation contains reusable code, instructions and synthetic software tests.

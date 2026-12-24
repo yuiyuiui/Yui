@@ -31,6 +31,7 @@ def parsers(commands):
     p.add_argument('--directory',type=Path)
     p.add_argument('--codex-binary',type=Path);p.add_argument('--auth-home',type=Path)
     p.add_argument('--rg-binary',type=Path);p.add_argument('--profiles-file',type=Path)
+    p.add_argument('--project-dir',type=Path,help='Use this OpenCode project for the initial isolated connection check')
     p.add_argument('--opencode-account',help='Select a saved account label inside each private OpenCode session')
     p.add_argument('--skill-root',type=Path)
     p.add_argument('--lean-library',action='append',type=Path,default=[])
@@ -247,7 +248,17 @@ def _run(args,storage):
         args.mode=args.mode or (previous['mode'] if previous else 'lean')
         report['mode']=args.mode
         defaults=json.loads(project_config.template(CORE).read_bytes())
-        profiles=(json.loads(args.profiles_file.read_text()) if args.profiles_file else
+        project=None
+        if args.project_dir is not None:
+            if args.profiles_file or args.opencode_account:
+                raise ValueError('Select models and accounts in the project when using --project-dir')
+            project=project_config.connection_project(args.project_dir,lean=args.mode=='lean')
+        elif args.carrier=='opencode' and not args.profiles_file:
+            raise local_config.rules.SetupRequired(
+                'OpenCode has no default model. Choose a provider/model for the connection test '
+                'with --project-dir or --profiles-file.')
+        profiles=(project_config.groups(project) if project else
+                  json.loads(args.profiles_file.read_text()) if args.profiles_file else
                   previous['profiles'] if previous else
                   project_config.defaults(args.carrier,defaults))
         import runtime_config
@@ -264,7 +275,7 @@ def _run(args,storage):
         import setup_checks
         with local_config.use(None),use_environment(None),environment(choices):
             if args.carrier=='opencode':
-                account=args.opencode_account or host_defaults.get('opencode',{}).get('account')
+                account=args.opencode_account
                 host,host_result=host_check(attempt,profiles,account)
             else:
                 if args.opencode_account:raise ValueError('Select --carrier opencode to use --opencode-account')
@@ -280,7 +291,10 @@ def _run(args,storage):
                 for folder in ('nl0/scripts','nl02lean/scripts','workflow/blocks')
                 for path in sorted((CORE/folder).glob('*')) if path.suffix in {'.py','.lean'}}}
         with local_config.use(candidate,provisional=True),use_environment(selected),use_profiles(profiles):
-            checks['provider']=setup_checks.provider(attempt,profiles if args.mode=='lean' else {'nl0':profiles['nl0']})
+            if project:
+                checks['provider']=setup_checks.project_provider(attempt,project,lean=args.mode=='lean')
+            else:
+                checks['provider']=setup_checks.provider(attempt,profiles if args.mode=='lean' else {'nl0':profiles['nl0']})
             if selected is not None:
                 checks.update(setup_checks.native(attempt,selected))
             specifications=list(args.lean_library)
@@ -307,6 +321,11 @@ def _run(args,storage):
                 candidate['libraries'].append({'name':name,'specification':bind(captured)})
                 checks['library:'+name]=checked
                 qualified.append(specification)
+            if args.carrier=='opencode':
+                # Keep the real probe in evidence, never as the next project's selection.
+                candidate['profiles']=project_config.defaults('opencode',defaults)
+                host['opencode']['providers']=[]
+                host['opencode'].pop('account',None)
             local_config.verify(candidate)
         write(local_config.path(),candidate)
         report.update(status='READY',configuration_published=True,configuration=bind(local_config.path()),

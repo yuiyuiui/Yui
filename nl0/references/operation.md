@@ -57,8 +57,9 @@ or change the carrier and its model settings together for future runs.
 Each input in a batch uses its own project unless an explicit project directory
 is shared.
 
-The generated file starts with the saved local model choices, or the factory
-defaults on a fresh installation. `model` supplies the NL0 model settings;
+Codex and Antigravity projects start with saved local choices or the factory
+defaults on a fresh installation. OpenCode projects start with null model IDs.
+`model` supplies the NL0 model settings;
 `phase_models.nl0_to_lean` supplies the Lean settings. The six entries in
 `stages` accept independent overrides of `id`, `reasoning_effort`, `speed`
 and `automatic_fallback`. Empty entries inherit the corresponding defaults.
@@ -76,8 +77,8 @@ existing project file. Each prepared run binds its effective settings in
 detached workers and supported recovery use the run's bound settings. A bounded
 continuation records the time remaining before the original deadline.
 The setup command separately records tool, environment and authentication locations.
-OpenCode model IDs use `provider/model`. Only providers selected during setup
-are available to the project. A project config contains no login material.
+OpenCode model IDs use `provider/model`. The project selects its providers
+and may supply a [session template](#opencode-session-template).
 Use `observe RUN` and `errors RUN` to follow a detached Antigravity or
 OpenCode case. Its updates stay in the run directory. Only a bound Codex
 owner can receive a Codex queue notification.
@@ -125,6 +126,62 @@ These configuration questions do not change the scheduling architecture:
 Initial/global NL0 authors, global Audit A, preparation, assembly and final acceptance
 remain serial. Local R reviewers and their repair authors share N active slots.
 Later Lean proofs use their own phase-sized or explicitly capped lane; waiting roles use no slot.
+
+### OpenCode session template
+
+Use `init-config PROJECT --carrier opencode`. Both `model.id` and
+`phase_models.nl0_to_lean.id` start at JSON `null`. Ask which `provider/model`
+the user wants for the active phases. Use the choice already supplied for
+this project when available. A full run needs both IDs. NL0 alone needs only
+the first, and translation or Audit B alone needs only the second. For a
+single run, `--nl0-model` and `--lean-model` also work. An unset active
+model stops preparation before any request. Existing projects and frozen
+jobs retain their explicit selections.
+
+The foreground owner checks the requested models,
+including stage overrides, against the user's actual OpenCode setup.
+Inspect only public provider and model metadata. Confirm that the selected
+endpoint belongs to the intended service before sending anything. Do not
+start a separate assistant or copy the user's entire client configuration.
+
+For built-in providers, an empty or absent `session_template` normally
+suffices. For a relay or another custom service, identify what a fresh
+OpenCode session needs to recognize the selected model. Carry the relevant
+provider definition, including any required model capabilities and limits,
+into the same project file. Adapt this illustrative fragment to the actual
+service and set the appropriate model IDs to `example/flash` in this example.
+
+```json
+{
+  "session_template": {
+    "providers": {
+      "example": {
+        "name": "Example service",
+        "package": "@opencode/ai/providers/openai-compatible",
+        "settings": {"baseURL": "https://example.invalid/v1"},
+        "models": {"flash": {"name": "Flash"}}
+      }
+    },
+    "accounts": {"example": "work"}
+  }
+}
+```
+
+Account labels are optional. The selected service uses its active login
+unless a label is specified. Rotate keys through OpenCode. Keep keys,
+authorization headers, secrets in URLs, file or environment substitutions,
+external packages, permissions and personal tools out of the template.
+Use built-in provider packages and saved OpenCode logins. If the service
+requires a different integration, report the missing requirement.
+
+Test a new or changed connection with
+`doctor --carrier opencode --project-dir PROJECT` after setup. Add `--no-lean`
+for NL0 alone. This sends a short synthetic request for each distinct
+profile and can use quota. A successful setup with the same project already
+performs this check. Pass `--project-dir PROJECT` on `prepare` or `run` when
+defining providers so a discovered parent directory cannot redirect a login.
+Each worker uses only its selected provider from the frozen configuration.
+Edit the project for future runs and retest changed settings.
 
 ## Entry commands
 

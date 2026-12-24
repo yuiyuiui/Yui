@@ -49,7 +49,7 @@ Keep the user's existing installations and data.
 ## Choose the client
 
 Use `--carrier codex` (default), `--carrier agy` or `--carrier opencode` on
-`setup` and `doctor`. Each has its own checked default. Use the same flag on
+`setup` and `doctor`. Each has its own local verification record. Use the same flag on
 a new project's `init-config`, `prepare` or `run`. Later jobs use the project
 selection. Rerunning setup for one client leaves the others alone.
 
@@ -61,11 +61,13 @@ selection. Rerunning setup for one client leaves the others alone.
 Antigravity needs a signed-in `agy` with ACP and HTTP MCP support. OpenCode
 needs `opencode acp` with the same capabilities. Discovery includes the CLI
 bundled with OpenCode.app. To select a specific installation set
-`YUI_AGY_BINARY` or `YUI_OPENCODE_BINARY` during setup. Check which models
-the client offers before using the factory choices (`gemini-4-neon` or
-`opencode/big-pickle`). A free provider can rate-limit the probe.
+`YUI_AGY_BINARY` or `YUI_OPENCODE_BINARY` during setup. Check that Antigravity
+supports the selected model (initially `gemini-4-neon`).
 
-For an authenticated OpenCode provider, choose a `provider/model` ID in
+OpenCode has no default model. For each setup or refresh, use an authorized
+project with `--project-dir` or supply an explicit test profile file. The
+live probe qualifies the installation. Its provider, account and model
+stay out of new project defaults. Choose a `provider/model` ID in
 both slots of `--profiles-file`. For example, a DeepSeek Flash file can contain
 
 ```json
@@ -77,11 +79,28 @@ both slots of `--profiles-file`. For example, a DeepSeek Flash file can contain
 
 Run `setup --carrier opencode --mode lean --profiles-file /path/to/profiles.json`.
 With a single authenticated provider, `--opencode-account "account label"`
-selects a saved account inside the isolated session. Repeating setup reuses
-the saved selection. Use only an authorized provider. The CLI must support
+selects a saved account inside the isolated probe. Use only an authorized provider. The CLI must support
 `auth export` and standalone `auth import`. Yui pipes that integration to a
 private workspace without changing the global account. Never place API keys
 in profiles, project settings, instructions or logs. A real probe may use quota.
+
+If the first connection requires a custom OpenCode provider, initialize the
+project before running setup. Prepare the [project session template](../nl0/references/operation.md#opencode-session-template)
+and select the models and optional account labels in that file.
+
+```sh
+.venv/bin/python -B nl0/scripts/yui.py init-config PROJECT --carrier opencode
+# Review and edit PROJECT/.yui/yui-config.json before the next command.
+.venv/bin/python -B nl0/scripts/yui.py setup --carrier opencode --mode lean --project-dir PROJECT
+```
+
+This uses the project instead of `--profiles-file` and `--opencode-account`.
+Setup leaves the two model IDs at JSON `null`. Provider definitions stay in
+the project. Supply an authorized test selection again on refresh. For another
+project on an already checked installation, use
+`doctor --carrier opencode --project-dir PROJECT` to test its connection
+without republishing the installation defaults. Both live checks use a
+synthetic request per distinct profile. Plain `doctor` makes no model calls.
 
 ## 2. Select the requested capability
 

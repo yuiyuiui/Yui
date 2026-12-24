@@ -243,6 +243,9 @@ def prepare(problem, *, track, profiles, max_concurrency=None, policy='normal',
             from runtime_config import host_tools,auth_home
             tools=host_tools()
             key=configuration['carrier']
+            if key=='opencode' and not resume:
+                from acp_client import project_binding
+                tools[key]=project_binding(tools[key],configuration)
             actual_host={key:tools[key],'ripgrep':{
                 'path':tools['tools']['ripgrep']['binary_path'],'sha256':tools['tools']['ripgrep']['sha256']},
                 'python':tools['tools']['python']['binary_path'],'auth_home':str(auth_home())}

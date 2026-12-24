@@ -67,11 +67,12 @@ def scientific_pins():
     return lean_environment.rules.pins(selected_environment())
 
 
-def validate_profile(profile):
+def validate_profile(profile, *, allow_unset=False):
     """Validate explicit carrier choices without substituting model or effort."""
     if (not isinstance(profile, dict) or set(profile) != {'id', 'reasoning_effort', 'speed', 'automatic_fallback'}
-            or not isinstance(profile['id'], str) or not profile['id'].strip()
-            or any(c in profile['id'] for c in '\n\r"\\')
+            or (not (allow_unset and profile['id'] is None) and (
+                not isinstance(profile['id'], str) or not profile['id'].strip()
+                or any(c in profile['id'] for c in '\n\r"\\')))
             or not isinstance(profile['reasoning_effort'],str)
             or profile['reasoning_effort'] not in {'none','minimal','low','medium','high','xhigh','max','ultra'}
             or profile['speed'] != 'standard' or profile['automatic_fallback'] is not False):

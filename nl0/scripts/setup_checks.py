@@ -110,7 +110,28 @@ def provider_metadata(profiles):
             connection.close()
 
 
-def provider(directory, profiles):
+def project_provider(directory, config, *, lean):
+    """Use the ordinary nonce check with the project's own frozen routing."""
+    import acp_client
+    import local_config
+    import project_config
+    local=local_config.current()
+    local['host']['opencode']=acp_client.project_binding(local['host']['opencode'],config)
+    bases=project_config.groups(config)
+    local['profiles']=bases
+    profiles=dict(bases) if lean else {'nl0':bases['nl0']}
+    for phase,override in config['stages'].items():
+        if not override or (not lean and phase not in ('nl0','audit-a')):
+            continue
+        groups=(('nl0','lean') if phase=='2basis' else
+                ('nl0',) if phase in ('nl0','audit-a') else ('lean',))
+        for group in groups:
+            profiles[phase+'-'+group]={**bases[group],**override}
+    with local_config.use(local,provisional=local_config.provisional()):
+        return provider(directory,profiles,probe_template=acp_client.session_template(config))
+
+
+def provider(directory, profiles, *, probe_template=None):
     """Check each distinct active profile through the actual isolated carrier."""
     from clean_stage import ArtifactStage
     from execution_state import Cancelled
@@ -118,6 +139,8 @@ def provider(directory, profiles):
     from local_config import carrier
     metadata=(provider_metadata(profiles) if carrier()=='codex' else
               {'method':'ACP session configuration readback','carrier':carrier()})
+    if probe_template is not None:
+        metadata['template_sha256']=hashlib.sha256(json.dumps(probe_template,sort_keys=True).encode()).hexdigest()
     completed=[];seen=set()
     for role,profile in profiles.items():
         identity=json.dumps(profile,sort_keys=True)
@@ -134,6 +157,8 @@ def provider(directory, profiles):
                 'Connection check only. Submit exactly '+json.dumps({'ready':True,'nonce':nonce})+
                 ' using submit_draft, then end your turn. Do not solve mathematics.',
                 phase='setup-provider',arm='direct',kind='json',library=False,validator=validate,timeout=90)
+            if probe_template is not None:
+                stage.probe_template=probe_template
             def stop(*args,**kwargs):
                 raise Cancelled('Bounded setup probe ended; retained diagnostic requires setup repair')
             stage.pause_error=stop

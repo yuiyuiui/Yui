@@ -17,12 +17,16 @@ Late and unassigned calls are rejected. A cancellation notification alone
 cannot complete a turn. The prompt's reply determines the terminal event.
 
 Antigravity uses its macOS login and an isolated customization directory.
-OpenCode gets private config, data, state and cache directories. Only the
-selected provider is enabled. A saved integration passes between the official
+OpenCode gets private config, data, state and cache directories. The worker
+uses only the selected provider and its definition from the frozen
+[project session template](operation.md#opencode-session-template).
+Yui supplies the session permissions, tools and model selection.
+A saved integration passes between the official
 CLI's export and import commands over a pipe. Account selection happens in
 the isolated copy. Temporary authentication state follows the role workspace
-lifecycle. The receipt contains the selected provider and optional account
-label, never a credential or the MCP capability URL.
+lifecycle. The profile binds the project configuration by digest. Project
+account labels stay in that configuration. Receipts contain neither credentials
+nor the MCP capability URL.
 
 `effective-acp.json` records the requested settings. The context check reads
 session negotiation, role instructions, advertised tools and dispatched prompts.

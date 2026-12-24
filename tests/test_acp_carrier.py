@@ -14,6 +14,7 @@ import harness_support
 import acp_client
 import entrypoint
 import fault_control
+import jobs
 import native_client
 from native_carrier import NativeCarrier
 import local_config
@@ -61,6 +62,194 @@ class CarrierTests(unittest.TestCase):
         (self.root/'.yui').symlink_to(harness_support.CORE, target_is_directory=True)
         with self.assertRaises(ValueError):
             self.init()
+
+    def test_opencode_starts_unselected_and_never_dispatches_an_implicit_model(self):
+        with local_config.use(self.opencode_host()):
+            config = self.init('--carrier','opencode')['configuration']
+            file = self.root/project_config.PROJECT_FILE
+            original = file.read_bytes()
+            for base in project_config.groups(config).values():
+                self.assertIsNone(base['id'])
+            with self.assertRaisesRegex(ValueError,'provider/model'):
+                project_config.connection_project(self.root)
+            with self.assertRaises(ValueError):
+                project_config.validate(config)
+            proof = self.root/'proof.md'
+            proof.write_text('Synthetic proof')
+            with patch.object(jobs,'prepare') as prepare, patch('target_selection.resolve') as target:
+                for cmd in ('prepare','run'):
+                    args = self.parser.parse_args([cmd,str(proof),'--track','nl0'])
+                    with self.assertRaisesRegex(ValueError,'provider/model'):
+                        entrypoint.dispatch(args)
+                prepare.assert_not_called()
+                target.assert_not_called()
+            args.nl0_model = 'chosen/flash'
+            self.assertEqual(entrypoint.profiles(args,config)['nl0']['id'],'chosen/flash')
+            args.track = 'full'
+            with self.assertRaisesRegex(ValueError,'provider/model'):
+                entrypoint.profiles(args,config)
+            args.lean_model = 'second/lean'
+            self.assertEqual(entrypoint.profiles(args,config)['lean']['id'],'second/lean')
+            self.assertEqual(file.read_bytes(),original)
+            config['model']['id'] = 'chosen/flash'
+            file.write_text(json.dumps(config))
+            project = project_config.connection_project(self.root,lean=False)
+            self.assertEqual(project['model']['id'],'chosen/flash')
+            self.assertIsNone(json.loads(file.read_text())['phase_models']['nl0_to_lean']['id'])
+
+    def test_opencode_null_is_only_an_installation_or_project_placeholder(self):
+        local = self.opencode_host()
+        native = local['host']['opencode']
+        native['providers'] = []
+        del native['account']
+        local['profiles'] = {k:dict(p,id=None) for k,p in local['profiles'].items()}
+        with local_config.use(local):
+            with self.assertRaises(ValueError):
+                runtime_config.model_profile('proof')
+            with self.assertRaises(ValueError):
+                local_config.rules.validate_runtime(local_config.for_job(local,local['profiles'],None))
+        native['account'] = 'should not be selected'
+        with self.assertRaises(ValueError):
+            local_config.rules.validate_config(local)
+
+    def relay(self, name='relay'):
+        directory = self.root if name=='relay' else self.root/name
+        directory.mkdir(exist_ok=True)
+        with local_config.use(None):
+            config = project_config.open_project(directory,carrier='opencode')
+        for profile in project_config.groups(config).values():
+            profile['id'] = name+'/flash'
+        config['session_template'] = {'providers':{name:{
+            'name':'Private service', 'env':['SERVICE_API_KEY'],
+            'package':'@opencode/ai/providers/openai-compatible',
+            'settings':{'baseURL':'https://example.invalid/v1'},
+            'models':{'flash':{'capabilities':{'tools':True},'limit':{'context':32000}}}}}}
+        return config
+
+    def test_project_session_is_data_only_and_never_overrides_isolation(self):
+        config = self.relay()
+        template = config['session_template']
+        self.assertEqual(project_config.validate(config),config)
+        for bad in (None, [], {'permission':{'*':'allow'}}, {'plugin':['external']},
+                    {'providers':[]}, {'accounts':{'relay':'--other'}},
+                    {'providers':{'relay':{'settings':{'apiKey':'sensitive'}}}},
+                    {'providers':{'relay':{'settings':{'headers':{'Authorization':'sensitive'}}}}},
+                    {'providers':{'relay':{'settings':{'baseURL':'https://user:secret@example.invalid'}}}},
+                    {'providers':{'relay':{'env':['NAME=secret']}}},
+                    {'providers':{'relay':{'package':'file:///tmp/other'}}}):
+            with self.subTest(bad=bad),self.assertRaises(ValueError):
+                project_config.validate(dict(config,session_template=bad))
+        for key in ('agy','codex'):
+            with self.assertRaises(ValueError):
+                project_config.validate(dict(config,carrier=key,session_template=template))
+
+    def test_custom_endpoint_requires_an_explicit_project_before_dispatch(self):
+        config = self.relay()
+        (self.root/project_config.PROJECT_FILE).write_text(json.dumps(config))
+        child = self.root/'nested'
+        child.mkdir()
+        source = child/'input.md'
+        source.write_text('Synthetic input')
+        with patch.object(jobs,'prepare') as prepare, patch('target_selection.resolve') as resolve:
+            resolve.return_value = {'status':'NEEDS_TARGET'}
+            for command in ('prepare','run'):
+                args = [command,str(source),'--track','nl0']
+                with self.assertRaisesRegex(ValueError,'--project-dir'):
+                    entrypoint.dispatch(self.parser.parse_args(args))
+                result = entrypoint.dispatch(self.parser.parse_args([*args,'--project-dir',str(self.root)]))
+                self.assertEqual(result,resolve.return_value)
+            self.assertEqual(resolve.call_count,2)
+            prepare.assert_not_called()
+
+    def opencode_host(self):
+        from local_setup_fixtures import configuration
+        local = configuration(self.root/'host')
+        host = local['host']
+        executable = host.pop('codex')
+        host['opencode'] = {key:executable[key] for key in ('binary_path','sha256','version')}
+        host['opencode'].update(carrier='opencode',providers=['previous'],account='old account')
+        local['profiles'] = {k:dict(p,id='previous/model') for k,p in local['profiles'].items()}
+        return local
+
+    def test_project_checks_use_distinct_profiles_and_leave_local_defaults_alone(self):
+        import setup_checks
+        local = self.opencode_host()
+        config = self.relay()
+        config['stages']['audit-a'] = {'id':'review/model'}
+        config['stages']['audit-b'] = {'id':'closure/model'}
+        config['session_template']['accounts'] = {'relay':'project account'}
+        file = self.root/project_config.PROJECT_FILE
+        file.write_text(json.dumps(config))
+        calls = []
+        class Probe:
+            def __init__(self, logs, contract, **kwargs):
+                self.logs = logs
+                self.mode = kwargs['phase']
+                self.model = runtime_config.model_profile(self.mode)['id']
+            def execute(self):
+                calls.append((self.model,acp_client.stage_template(self),runtime_config.host_tools()['opencode']))
+                self.logs.mkdir()
+                (self.logs/'result.json').write_text('{}')
+                return {'status':'ACCEPTED','execution_health':'NO_RECORDED_FAULT',
+                        'identity_and_input_boundary_verified':True},None
+            def release_resources(self,reason):
+                pass
+        with patch('clean_stage.ArtifactStage',Probe),local_config.use(local):
+            for lean in (False,True):
+                calls.clear()
+                directory = self.root/str(lean)
+                directory.mkdir()
+                project = project_config.connection_project(self.root)
+                setup_checks.project_provider(directory,project,lean=lean)
+                self.assertCountEqual([m for m,_,_ in calls],
+                                      ['relay/flash','review/model']+(['closure/model'] if lean else []))
+                for _,template,native in calls:
+                    self.assertEqual(template,config['session_template'])
+                    self.assertNotIn('account',native)
+                self.assertNotIn('example.invalid',(directory/'provider.json').read_text())
+                self.assertEqual(local_config.current(),local)
+            other = self.relay('other')
+            self.assertEqual(acp_client.project_binding(local['host']['opencode'],other)['providers'],['other'])
+            legacy = self.relay('previous')
+            del legacy['session_template']
+            self.assertEqual(acp_client.project_binding(local['host']['opencode'],legacy),local['host']['opencode'])
+
+    def test_frozen_opencode_job_uses_project_provider_and_only_its_own_account(self):
+        local = self.opencode_host()
+        config = self.relay()
+        config['stages']['audit-a'] = {'id':'review/model'}
+        config['session_template']['accounts'] = {'review':'review account'}
+        file = self.root/project_config.PROJECT_FILE
+        file.write_text(json.dumps(config))
+        problem = self.root/'proof.md'
+        problem.write_text('A synthetic proof.')
+        with local_config.use(local),local_config.select('opencode'):
+            job = jobs.prepare(problem,track='nl0',profiles=project_config.groups(config),configuration=config)
+            self.assertEqual(local_config.current(),local)
+        self.assertEqual(job['native_components']['providers'],['relay','review'])
+        self.assertNotIn('account',job['native_components'])
+        self.assertEqual(job['local_configuration']['host']['opencode'],job['native_components'])
+        file.write_text('{}')
+        with jobs.scientific_context(job),patch.object(acp_client,'connect') as connect:
+            for mode, name, account in [('nl0','relay',None), ('audit-a','review','review account')]:
+                profile = runtime_config.model_profile(mode)
+                stage = SimpleNamespace(model=profile['id'],model_selection=profile,
+                    work=self.root/mode,logs=self.root,system='synthetic')
+                env = {}
+                acp_client.launch(stage,runtime_config.host_tools()['opencode'],env)
+                settings = json.loads((stage.work/'state/config/opencode/opencode.json').read_bytes())
+                self.assertEqual(settings['enabled_providers'],[name])
+                self.assertEqual(settings.get('providers',{}),
+                                 config['session_template']['providers'] if name=='relay' else {})
+                self.assertEqual(settings['model'],profile['id'])
+                self.assertEqual(settings['permission']['*'],'deny')
+                self.assertEqual(env['OPENCODE_DISABLE_EXTERNAL_SKILLS'],'1')
+                self.assertEqual(connect.call_args.args[-1],account)
+                self.assertNotIn('baseURL',(stage.logs/'native-client.json').read_text())
+            project_config.for_run(job).write_text('{}')
+            with self.assertRaisesRegex(ValueError,'configuration changed'):
+                acp_client.launch(stage,job['native_components'],{})
+            self.assertEqual(connect.call_count,2)
 
     def test_each_carrier_has_its_own_setup_and_frozen_role(self):
         with local_config.use(None), local_config.select('agy'):

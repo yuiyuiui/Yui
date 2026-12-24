@@ -23,6 +23,7 @@ def main():
     doctor=commands.add_parser('doctor')
     doctor.add_argument('--carrier',choices=local_config.rules.CARRIERS,default='codex')
     doctor.add_argument('--no-lean',action='store_true',help='Check the host carrier/isolation for pure NL0 without selecting Lean')
+    doctor.add_argument('--project-dir',type=Path,help='Also test this OpenCode project with a short live request per distinct profile (may use quota)')
     delivered=commands.add_parser('verify-delivery',help='Recheck a retained public delivery directory')
     delivered.add_argument('directory',type=Path)
     delivered.add_argument('--comparator',type=Path,help='Also run this compatible upstream Comparator executable on a disposable copy')
@@ -92,12 +93,22 @@ def execute(args):
         except (OSError,ValueError,KeyError,subprocess.SubprocessError) as error:
             print(json.dumps(getattr(error,'request',{'status':'REQUEST_NOT_STARTED_OR_BLOCKED','error':str(error)}),indent=2));return 1
     elif args.command == 'doctor':
+        from execution_state import Cancelled
         try:
             from contextlib import nullcontext
             from runtime_config import use_environment
             with use_environment(None) if args.no_lean else nullcontext():
-                print(json.dumps({'status': 'ENVIRONMENT-CHECKED', 'resolved_environment': verify()}, indent=2))
-        except (OSError,ValueError,subprocess.SubprocessError) as error:
+                environment=verify()
+                result={'status':'ENVIRONMENT-CHECKED','resolved_environment':environment}
+                if args.project_dir is not None:
+                    import project_config, setup_checks, tempfile
+                    project=project_config.connection_project(args.project_dir,lean=environment['lean'] is not None)
+                    with tempfile.TemporaryDirectory(prefix='yui-provider-check-') as directory:
+                        setup_checks.project_provider(directory,project,lean=environment['lean'] is not None)
+                        checks=json.loads((Path(directory)/'provider.json').read_bytes())
+                        result['project_models_checked']=[row['actual_model'] for row in checks['actual_carriers']]
+                print(json.dumps(result,indent=2))
+        except (OSError,ValueError,Cancelled,subprocess.SubprocessError) as error:
             print(json.dumps(getattr(error,'request',{'status':'ENVIRONMENT_CHECK_FAILED','error':str(error)}),indent=2));return 1
     elif args.command == 'selftest':
         directory = CORE / 'tests'

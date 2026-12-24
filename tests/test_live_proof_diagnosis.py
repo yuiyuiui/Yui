@@ -144,6 +144,51 @@ class LiveDiagnosisTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'Changed live attempt'):
             proof_diagnosis.prepare_live(s,request,interface,self.root/'tampered')
 
+    def test_foundation_worker_lends_one_slot_and_reuses_private_diagnosis(self):
+        import audit_b_mapping
+        import proof_obligations
+        from native_fixture import NativeFixture
+        from types import SimpleNamespace
+        budget=concurrency.Budget(concurrency.resolve(1),role='foundation')
+        req=SimpleNamespace(contract=self.cp,plan=self.plan,documents={})
+        author=proof_obligations.start_worker(req,self.root/'attempt',budget)
+        self.stages.append(author)
+        author.thread_id='foundation-author'
+        request=self.request(author)
+        advice={'route':'LOCAL_PROOF_REPAIR','explanation':'The attempt uses an unknown name.',
+                'locations':[{'document':'plan.json','pointer':'/steps/0/statement'}],
+                'comparison':None,'repair_advice':'Use the given hypothesis instead.'}
+        def respond(fixture,handler,number,payload):
+            fixture.tool(handler,number,'submit_draft',advice)
+        actual=audit_b_mapping.AssemblyStage
+        with NativeFixture(self.root/'private-provider',responder=respond) as fixture:
+            def stage(*args,**kwargs):
+                self.assertIs(kwargs['budget'],budget)
+                self.assertEqual(budget.report()['active_model_stages'],0)
+                fixture.stage.release_resources('USER_CANCELLED')
+                kwargs['timeout']=20
+                fixture.stage=actual(*args,**kwargs)
+                return fixture.stage
+            with patch.object(audit_b_mapping,'AssemblyStage',side_effect=stage),budget:
+                first=author.dispatch('report_proof_obstruction',request)
+                again=author.dispatch('report_proof_obstruction',request)
+                self.assertEqual(budget.report()['active_model_stages'],1)
+                self.assertEqual(first['diagnosis'],again['diagnosis'])
+                self.assertTrue(first['diagnosis']['execution']['record_context_qualified'])
+                self.assertFalse(first['repair_requested'] or first['accepted'] or first['stage_complete'])
+                self.assertEqual(len(fixture.calls),1)
+        self.assertEqual(author.thread_id,'foundation-author')
+        self.assertFalse(author.submission_closed)
+        self.assertEqual(budget.report()['observed_peak_model_stages'],1)
+        self.assertEqual(budget.report()['active_model_stages'],0)
+
+    def test_foundation_slots_are_not_serial_review_slots(self):
+        from clean_stage import ArtifactStage
+        for role,phase in [('foundation','control'),('audit_r','interface-proof-diagnosis')]:
+            with self.assertRaisesRegex(ir.Invalid,'serial non-proof budget'):
+                ArtifactStage(self.root/'invalid','',phase=phase,
+                              budget=concurrency.Budget(concurrency.resolve(1),role=role))
+
     def test_private_obligation_uses_its_actual_source_in_the_native_diagnostic(self):
         import audit_b_mapping
         from native_fixture import NativeFixture
